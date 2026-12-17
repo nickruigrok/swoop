@@ -1,0 +1,24 @@
+# The window is resized while an observation is in flight. The old ticket,
+# transform and late frames are rejected and a fresh full observation of the
+# new geometry is required before any relative crop.
+scope target=1 image=1600x1000 window=800x500 origin=-1440,120 at=0ms
+acquire verifier at=0ms expect=start
+frame at=0ms damage=full
+take verifier at=1ms expect=full reason=baseline
+ack verifier outcome=processed expect=accepted
+frame at=20ms damage=100,80,400x60 expect=accepted
+take verifier at=21ms expect=regions exact=100,80,400x60
+map rect=100,80,400x60 expect=50,40,200x30
+geometry image=1200x1000 window=600x500 origin=-1440,120 at=30ms
+ack verifier outcome=processed expect=ignored
+map rect=100,80,400x60 revision=1 expect=stale
+frame at=31ms damage=0,0,10x10 revision=old expect=stale
+take verifier at=32ms expect=nothing
+frame at=40ms damage=0,0,10x10 expect=accepted
+take verifier at=41ms expect=full reason=geometry exact=0,0,1200x1000
+ack verifier outcome=processed expect=accepted
+# Damage is clipped to the new content bounds
+frame at=60ms damage=1100,900,200x200 expect=accepted
+take verifier at=61ms expect=regions exact=1100,900,100x100
+map rect=1100,900,200x200 expect=550,450,50x50
+end at=100ms expect=stop

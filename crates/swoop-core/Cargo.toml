@@ -1,0 +1,19 @@
+[package]
+name = "swoop-core"
+description = "Portable decision engine for Swoop: observation scheduling, damage accumulation and capture lifecycle."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+# rlib for Rust callers and tests, staticlib for the macOS app (C ABI in src/ffi.rs).
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+# Intentionally empty: the core uses the standard library only.
+
+[lints]
+workspace = true

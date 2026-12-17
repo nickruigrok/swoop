@@ -1,0 +1,4 @@
+module CSwoopCore {
+    header "swoop.h"
+    export *
+}

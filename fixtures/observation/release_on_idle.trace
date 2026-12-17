@@ -1,0 +1,31 @@
+# The stream stops 500 ms after the last consumer releases it, is reused if a
+# consumer returns within that period, and stops immediately when the session ends.
+scope target=1 image=800x600 window=400x300 at=0ms
+acquire verifier at=0ms expect=start
+frame at=10ms damage=full
+release verifier at=100ms expect=none deadline=600ms
+frame at=200ms damage=0,0,10x10 expect=accepted
+poll at=599ms expect=none deadline=600ms
+poll at=600ms expect=stop
+frame at=700ms damage=0,0,10x10 expect=not-captured
+counters starts=1 stops=1 not-captured=1
+acquire verifier at=800ms expect=start
+frame at=810ms damage=full
+take verifier at=811ms expect=full reason=baseline
+ack verifier outcome=processed expect=accepted
+release verifier at=900ms expect=none deadline=1400ms
+acquire model at=1000ms expect=none
+poll at=1500ms expect=none deadline=none
+release model at=1600ms deadline=2100ms
+end at=1700ms expect=stop
+counters starts=2 stops=2
+# Acquiring when the grace deadline already expired restarts the stream
+# instead of silently reusing the one that should have stopped.
+scope target=2 image=800x600 window=400x300 at=2000ms
+acquire verifier at=2000ms expect=start
+frame at=2010ms damage=full
+release verifier at=2100ms expect=none deadline=2600ms
+acquire verifier at=2600ms expect=restart deadline=none
+take verifier at=2601ms expect=nothing
+poll at=3000ms expect=none deadline=none
+counters starts=4 stops=3

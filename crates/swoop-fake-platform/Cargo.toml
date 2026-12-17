@@ -1,0 +1,19 @@
+[package]
+name = "swoop-fake-platform"
+description = "Synthetic platform adapter and trace replayer for testing swoop-core without any native dependencies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "swoop-replay"
+path = "src/main.rs"
+
+[dependencies]
+swoop-core = { path = "../swoop-core" }
+
+[lints]
+workspace = true

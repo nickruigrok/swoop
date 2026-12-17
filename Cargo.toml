@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/swoop-core", "crates/swoop-fake-platform"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/nickruigrok/swoop"
+rust-version = "1.88"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+# The static library is linked into the macOS app. Keep release builds small
+# and deterministic; panics are caught at the C ABI boundary, so unwinding
+# stays enabled.
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = 3
+debug = false

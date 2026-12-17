@@ -1,0 +1,27 @@
+# Scrolling the fixture list. The model-policy consumer is deferred while the
+# content moves and receives one observation once motion settles for 100 ms.
+# The verifier is never deferred.
+scope target=1 image=1600x1000 window=800x500 at=0ms
+acquire verifier at=0ms expect=start
+acquire model at=0ms expect=none
+frame at=0ms damage=full expect=accepted motion=still
+take verifier at=1ms expect=full
+ack verifier outcome=processed expect=accepted
+take model at=1ms expect=full
+ack model outcome=processed expect=accepted
+# The list occupies 0,200,1600x600 (60% of the content)
+frame at=100ms damage=0,200,1600x600 expect=accepted motion=moving
+take model at=101ms expect=deferred retry=200ms
+frame at=116ms damage=0,200,1600x600 motion=moving
+frame at=133ms damage=0,200,1600x600 motion=moving
+take model at=134ms expect=deferred retry=233ms
+take verifier at=134ms expect=regions exact=0,200,1600x600 frame=4
+ack verifier outcome=processed expect=accepted
+frame at=150ms status=idle expect=idle
+take model at=232ms expect=deferred retry=233ms
+# Exactly at the settle deadline: one fresh observation with every change
+take model at=233ms expect=regions exact=0,200,1600x600 frame=4
+ack model outcome=processed expect=accepted
+take model at=300ms expect=unchanged
+stats deferred=3
+end at=400ms expect=stop
