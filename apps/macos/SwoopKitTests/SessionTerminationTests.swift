@@ -63,14 +63,15 @@ struct SessionTerminationTests {
 
     @Test("Losing a granted permission ends the session; never having it does not")
     func permissionLoss() async {
-        var granted = true
+        @MainActor final class Permission { var granted = true }
+        let permission = Permission()
         var ends: [ScopeEndReason] = []
         let center = NotificationCenter()
         let termination = SessionTermination(workspaceCenter: center, distributedCenter: center) { ends.append($0) }
-        termination.monitorPermission(every: .milliseconds(5)) { granted }
+        termination.monitorPermission(every: .milliseconds(5)) { permission.granted }
         try? await Task.sleep(for: .milliseconds(20))
         #expect(ends.isEmpty)
-        granted = false
+        permission.granted = false
         await waitUntil { !ends.isEmpty }
         #expect(ends == [.permissionRevoked])
 

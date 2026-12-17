@@ -7,6 +7,10 @@
 //!   the handle; afterwards every call except destroy returns `SWOOP_ERR_POISONED`.
 //! * No Rust enum, Rust layout, native handle or pixel crosses the boundary.
 
+// The C ABI: raw pointers from the caller. Every unsafe block states its
+// invariant in a `// SAFETY:` comment.
+#![allow(unsafe_code)]
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
@@ -18,7 +22,7 @@ use crate::observation::{
     MAX_DAMAGE_INPUT, MAX_REGIONS, Observation, ObservationConfig, ObservationStats,
 };
 use crate::session::{EndReason, ScopeSpec};
-use crate::{ABI_VERSION, Engine, EngineConfig, EngineError};
+use crate::{ABI_VERSION, Engine, EngineConfig, EngineError, saturating_u32};
 
 pub type SwoopStatus = i32;
 
@@ -323,13 +327,10 @@ unsafe fn with_engine_mut(
         return SWOOP_ERR_POISONED;
     }
     let engine = &mut handle.engine;
-    match catch_unwind(AssertUnwindSafe(|| body(engine))) {
-        Ok(status) => status,
-        Err(_) => {
-            handle.poisoned = true;
-            SWOOP_ERR_PANIC
-        }
-    }
+    catch_unwind(AssertUnwindSafe(|| body(engine))).unwrap_or_else(|_| {
+        handle.poisoned = true;
+        SWOOP_ERR_PANIC
+    })
 }
 
 /// Shared-reference variant of [`with_engine_mut`].
@@ -414,7 +415,7 @@ pub unsafe extern "C" fn swoop_engine_create(
             // SAFETY: non-null and readable per the contract.
             let raw = unsafe { config.read() };
             if raw.abi_version != ABI_VERSION
-                || raw.struct_size as usize != std::mem::size_of::<SwoopEngineConfig>()
+                || raw.struct_size as usize != size_of::<SwoopEngineConfig>()
             {
                 return SWOOP_ERR_ABI_MISMATCH;
             }
@@ -735,7 +736,7 @@ unsafe fn write_observation(
         retry_at_ns: observation.retry_at_ns.unwrap_or(SWOOP_NO_DEADLINE),
         kind: observation.kind as u32,
         full_reason: observation.full_reason as u32,
-        region_count: count as u32,
+        region_count: saturating_u32(count),
         reserved: 0,
     };
     // SAFETY: checked non-null by the caller.

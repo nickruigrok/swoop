@@ -8,7 +8,7 @@ SWOOP_BUNDLE_IDENTIFIER = $(SWOOP_BUNDLE_ID_PREFIX).swoop
 MARKETING_VERSION = 0.1.0
 CURRENT_PROJECT_VERSION = 1
 
-// Apple silicon, macOS 14 or later (plan section 1).
+// Apple silicon, macOS 14 or later.
 MACOSX_DEPLOYMENT_TARGET = 14.0
 ARCHS = arm64
 

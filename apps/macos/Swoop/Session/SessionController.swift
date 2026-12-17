@@ -1,0 +1,1102 @@
+import Combine
+import CoreGraphics
+import Foundation
+import SwoopKit
+
+/// The app side of one selected window's session: the glue between the
+/// panel, voice, connections, window tracking and the single
+/// ``CommandSession`` that owns every command decision.
+///
+/// Single source of truth:
+/// * Commands, modes, approvals, highlights, consent and remote transfers live
+///   in ``CommandSession`` (and the portable engine behind it). This class
+///   holds no policy: it forwards user actions and native events, and mirrors
+///   what the panel needs to explain.
+/// * The connection and model live in ``ConnectionsController``. This class
+///   reports them to the session and never selects, signs in or fetches.
+/// * Voice lives in ``PushToTalkController``. This class turns its lifecycle
+///   into listening events and its outcomes into the same request path as
+///   typing.
+///
+/// ``CommandSession`` is the only sender: remote payloads are prepared,
+/// approved and transmitted only by its `PREPARE_PAYLOAD` / `TRANSMIT`
+/// effects. No ``RemoteRequestController`` is created for a session.
+@MainActor
+final class SessionController: ObservableObject {
+    /// Everything native the session uses. Production values come from
+    /// `SessionModel`; tests substitute fakes with no permissions, capture,
+    /// input or network.
+    struct Dependencies {
+        /// The session's Accessibility, wrapped so the scope and measured
+        /// capability rows the command session received can be read back.
+        var accessibility: ScopeRecordingAccessibility
+        var gate: DispatchGate
+        /// Physical takeover observation. Without it Act stays unavailable.
+        var takeover: TakeoverMonitor?
+        /// Remote help (the app's ``ProviderCoordinator``), or nil for local only.
+        var assistant: (any CommandRemoteAssistant)?
+        /// Scoped window images for payloads, or nil for text-only remote help.
+        var imageSource: (any CommandImageSource)?
+        /// The image source's ledger: why an image was withheld, for the panel.
+        var imageLedger: PayloadImageLedger?
+        var clock: any CommandClock = SystemCommandClock()
+        var configuration = CommandEngine.Configuration()
+        /// Fresh window-server metadata for the selected window. Never prompts.
+        /// Production reads it off the main thread.
+        var lookupWindow: @MainActor (CGWindowID) async -> WindowDescriptor?
+        /// Activates the target application and reports whether it became
+        /// frontmost.
+        var returnFocus: @MainActor (pid_t) async -> Bool
+        /// Accessibility trust, read without prompting.
+        var isTrusted: @MainActor () -> Bool
+        /// Input Monitoring, read without prompting (`CGPreflightListenEventAccess`).
+        var inputMonitoringGranted: @MainActor () -> Bool
+        /// App-owned capability rows, read without prompting.
+        var capabilityInputs: @MainActor () -> SessionCapabilityInputs
+        /// How often window identity, geometry and capabilities are re-read
+        /// while the session is active. Nil disables polling (tests call
+        /// ``refreshTarget()`` instead). Nothing is polled once the session ends.
+        var pollInterval: Duration? = .milliseconds(250)
+        /// Exclusions, secure input and secure fields. When set, every remote path, field read and typing
+        /// step goes through it; an excluded or unidentified target stays
+        /// local. Production always sets it.
+        var privacy: SessionPrivacyGuard?
+        /// After the target application was activated: whether the selected
+        /// window itself is ready to be acted on (``AccessibilityService/handBackStatus(geometry:)``).
+        /// Nil skips the check (tests without Accessibility).
+        var handBackStatus: (@MainActor (AccessibilityGeometry) async -> Result<AccessibilityHandBack, AccessibilityFailure>)?
+        /// How long a hand-back waits for the selected window to become ready.
+        var handBackTimeout: Duration = .milliseconds(500)
+        var sequencer: CommandSequencer? = nil
+    }
+
+    /// A request outside the local grammar that remote help could answer,
+    /// waiting for the user's consent. The exact text is shown and only sent
+    /// after "Allow and Send".
+    struct ConsentPrompt: Equatable, Identifiable {
+        /// What the card asks for.
+        enum Purpose: Equatable {
+            /// A request outside the local grammar, sent as text.
+            case text
+            /// "find the settings icon" found no labeled control in a complete
+            /// Accessibility snapshot: one image of this window may locate it.
+            /// Needs the image opt-in and Screen Recording; every image is
+            /// still shown for approval before it is sent.
+            case visualFallback
+        }
+
+        let id: UInt64
+        let request: String
+        let offer: CommandConsentOffer
+        var purpose: Purpose = .text
+        var modelFirst = false
+        var connection: ProviderConnection { offer.connection }
+        var selection: ModelSelection { offer.selection }
+        var imagesAvailable: Bool { offer.imagesAvailable }
+    }
+
+    let target: WindowDescriptor
+    /// Nil only when the command engine could not be created (ABI mismatch).
+    let command: CommandSession?
+    let connections: ConnectionsController?
+    let engineError: CommandEngineError?
+
+    @Published private(set) var act: ActAvailability = .missing(.semanticAccess, .permissionRequired)
+    @Published private(set) var consentPrompt: ConsentPrompt?
+    @Published private(set) var modelFirst = false
+    @Published private var grantingConsent = false
+
+    /// A local-first grant must never silently expand to cover every request.
+    var canChangeInterpretation: Bool {
+        guard let command else { return false }
+        return command.status.state == .ready && !command.hasQueuedAction && !isReturningFocus
+            && !grantingConsent && consentPrompt == nil && pendingConsent == nil && !command.remote.consentsToText
+            && (command.remote.isAvailable || modelFirst)
+    }
+
+    func setModelFirst(_ enabled: Bool) {
+        guard canChangeInterpretation, enabled != modelFirst else { return }
+        endInteraction()
+        modelFirst = enabled
+    }
+    /// A short local status that is not an engine decision (focus hand-back,
+    /// connection changes, discarded voice requests).
+    @Published private(set) var notice: String?
+    @Published private(set) var windowFrame: CGRect
+    @Published private(set) var geometryRevision: UInt64 = 1
+    /// The last request the panel submitted, shown locally only.
+    @Published private(set) var lastRequest: String?
+    /// The session ended; the reason it gives the app.
+    @Published private(set) var endReason: ScopeEndReason?
+    /// Approval hand-back is in progress (the target app is being activated).
+    @Published private(set) var isReturningFocus = false
+    /// Why remote help is off for this target (excluded or unidentified app), if it is.
+    @Published private(set) var privacyNotice: String?
+    /// The visual capture row as last read (Screen Recording), for the visual consent card.
+    @Published private(set) var visualCapture: CapabilityStatus = .unsupported
+    /// Why the image for the current request was withheld, if it was. Holds
+    /// only while the engine is still in the generation it was requested in.
+    @Published private(set) var imageWithheld: PayloadImageLedger.Withheld?
+    /// The engine's highlight while the overlay can place it: the window is
+    /// on screen and the scope holds its current frame. Once placement is
+    /// lost it stays hidden until the engine publishes a highlight again.
+    @Published private(set) var visibleHighlight: CommandHighlight?
+    /// Called once when the session ends for a reason other than the panel
+    /// asking (target lost, capture revoked, idle expiry, engine failure),
+    /// with whether the last action may have taken effect. That flag comes
+    /// from the ending status itself, which `command.status` may not hold yet.
+    var onEnded: (@MainActor (ScopeEndReason, String, Bool) -> Void)?
+    /// The engine cancelled audio: cancel push to talk.
+    var onCancelAudio: (@MainActor () -> Void)?
+    /// The current push-to-talk press. Its outcome carries it to ``receive(_:press:)``.
+    private(set) var voicePress: UInt64 = 0
+
+    private let dependencies: Dependencies
+    private var appInputs: SessionCapabilityInputs
+    private var trustedAtLastCheck = false
+    private var wasActive = false
+    /// Set while (re)starting, when the session passes through Inactive on purpose.
+    private var starting = false
+    /// Why the app itself is ending the session (window gone), when it knows better than the engine's reason.
+    private var pendingEndReason: ScopeEndReason?
+    /// The request just submitted, until the engine's first settled answer
+    /// to it, and its interaction. Only that answer may offer the consent
+    /// card, once, and only while the interaction is current.
+    private var consentCandidate: (request: String, interaction: UInt64)?
+    /// A consent card that waits for the offer to be re-issued (a provider
+    /// change is still running), bound to its interaction.
+    private var pendingConsent: (request: String, interaction: UInt64, purpose: ConsentPrompt.Purpose)?
+    private var pollTask: Task<Void, Never>?
+    private var remoteTail: Task<Void, Never>?
+    private var cancellables: Set<AnyCancellable> = []
+    private var lastPrompt: UInt64 = 0
+    private var shutDown = false
+    /// The current interaction: a typed request, spoken request, approval,
+    /// consent send or Resume that may wait for the focus hand-back. See
+    /// ``beginInteraction()`` and ``endInteraction()``.
+    private var interaction: UInt64 = 0
+    private var observedMode: CommandMode = .guide
+    /// Set while Swoop itself ends an earlier press's listening, so the new
+    /// press's audio is not cancelled with it.
+    private var endingStaleListening = false
+    /// Only the latest start may end the session or report its outcome.
+    private var startToken: UInt64 = 0
+    private var refreshingAccess = false
+    private var inputMonitoringGrantedAtLastCheck = false
+    /// The Accessibility scope has not accepted the current frame yet (it
+    /// can lag the window server at the end of a drag): retried on the next poll.
+    private var geometryPending = false
+    /// Connections signed out while their account summary had not caught up:
+    /// the summary seen then. Treated as signed out until it changes.
+    private var signingOut: [ConnectionID: PlanAccountSummary?] = [:]
+
+    init(target: WindowDescriptor, connections: ConnectionsController?, dependencies: Dependencies) {
+        self.target = target
+        self.connections = connections
+        self.dependencies = dependencies
+        windowFrame = target.bounds
+        appInputs = dependencies.capabilityInputs()
+        let privacy = dependencies.privacy
+        let accessibility: any CommandAccessibility = privacy.map { SessionPrivacyAccessibility(dependencies.accessibility, privacy: $0) }
+            ?? dependencies.accessibility
+        let assistant = dependencies.assistant.map { base in privacy.map { SessionPrivacyAssistant(base, privacy: $0) } ?? base }
+        let imageSource = dependencies.imageSource.map { base in
+            privacy.map { SessionPrivacyImageSource(base, privacy: $0, ledger: dependencies.imageLedger) } ?? base
+        }
+        privacyNotice = privacy?.targetRefusal?.message
+        do throws(CommandEngineError) {
+            command = try CommandSession(accessibility: accessibility, gate: dependencies.gate,
+                                         takeover: dependencies.takeover, assistant: assistant,
+                                         imageSource: imageSource, clock: dependencies.clock,
+                                         configuration: dependencies.configuration, sequencer: dependencies.sequencer)
+            engineError = nil
+        } catch {
+            command = nil
+            engineError = error
+        }
+        privacy?.onRefusal { [weak self] refusal in
+            Task { @MainActor in self?.privacyRefused(refusal) }
+        }
+        dependencies.imageLedger?.onWithheld { [weak self] withheld in self?.imageWasWithheld(withheld) }
+        observe()
+    }
+
+    // MARK: Lifecycle
+
+    /// Starts Guide at the selected window’s current bounds without prompting
+    /// or contacting a provider. A superseded start returns false and leaves
+    /// the outcome to its replacement.
+    @discardableResult
+    func start() async -> Bool {
+        guard let command, !shutDown else { return false }
+        startToken &+= 1
+        let token = startToken
+        endInteraction()
+        appInputs = dependencies.capabilityInputs()
+        if let current = await dependencies.lookupWindow(target.windowNumber), current.processID == target.processID,
+           current.bounds != windowFrame {
+            windowFrame = current.bounds
+            geometryRevision &+= 1
+        }
+        guard token == startToken, !shutDown else { return false }
+        geometryPending = false
+        let descriptor = WindowDescriptor(windowNumber: target.windowNumber, processID: target.processID,
+                                          applicationName: target.applicationName, title: target.title, bounds: windowFrame,
+                                          layer: target.layer, alpha: target.alpha, isOnScreen: target.isOnScreen)
+        let geometry = AccessibilityGeometry(revision: geometryRevision, frame: windowFrame)
+        trustedAtLastCheck = dependencies.isTrusted()
+        inputMonitoringGrantedAtLastCheck = dependencies.inputMonitoringGranted()
+        starting = true
+        wasActive = false
+        let started = await command.start(target: descriptor, geometry: geometry, capabilities: appInputs.snapshot)
+        guard token == startToken else { return false }
+        starting = false
+        guard !shutDown else { return false }
+        observedMode = command.status.mode
+        refreshAct()
+        guard started else {
+            finish(.targetLost, message: command.status.message)
+            return false
+        }
+        wasActive = true
+        await syncRemote()
+        guard token == startToken, !shutDown else { return false }
+        startPolling()
+        return command.status.isActive
+    }
+
+    /// Stop, panel close, lock, sleep, quit or a new target. Releases the
+    /// scope, takeover observation, highlights, approvals and remote work.
+    /// Idempotent.
+    func shutdown() {
+        guard !shutDown else { return }
+        shutDown = true
+        endInteraction()
+        pollTask?.cancel()
+        pollTask = nil
+        consentPrompt = nil
+        cancellables.removeAll()
+        command?.shutdown()
+    }
+
+    /// Re-reads trust and Input Monitoring after the user changed them in
+    /// System Settings (an explicit Refresh). If access was gained while
+    /// nothing is in progress, the session restarts on the same window in
+    /// Guide so the new access is used. Never prompts and never loops:
+    /// overlapping refreshes do nothing while one runs, and Input Monitoring
+    /// granted in a way only a relaunch can use restarts once.
+    func refreshAccess() async {
+        guard !refreshingAccess else { return }
+        refreshingAccess = true
+        defer { refreshingAccess = false }
+        if let command, !shutDown {
+            await command.refreshCapabilities()
+        }
+        refreshAct()
+        guard let command, !shutDown, command.status.isActive, !command.status.isBusy,
+              command.status.state != .listening, consentPrompt == nil, !isReturningFocus else { return }
+        let trusted = dependencies.isTrusted()
+        let inputGranted = dependencies.inputMonitoringGranted()
+        let gainedTrust = !trustedAtLastCheck && trusted
+        let gainedInputMonitoring = !inputMonitoringGrantedAtLastCheck && inputGranted
+            && dependencies.takeover != nil && dependencies.takeover?.status != .available
+        trustedAtLastCheck = trusted
+        inputMonitoringGrantedAtLastCheck = inputGranted
+        guard gainedTrust || gainedInputMonitoring else { return }
+        notice = nil
+        guard await start() else { return }
+        if gainedInputMonitoring, dependencies.takeover?.status != .available {
+            notice = "Input Monitoring is on, but Swoop can't use it yet. Quit and reopen Swoop to use Act."
+        }
+    }
+
+    // MARK: Interactions
+
+    /// Starts a new interaction and ends the previous one. A focus hand-back
+    /// still in flight for an ended interaction returns to nothing: it never
+    /// submits, approves, rejects, resumes or cancels on behalf of what
+    /// replaced it.
+    private func beginInteraction() -> UInt64 {
+        endInteraction()
+        return interaction
+    }
+
+    /// Cancellation, superseding input, another voice press, a mode, target,
+    /// model or consent change, and teardown end the current interaction.
+    private func endInteraction() {
+        interaction &+= 1
+        consentCandidate = nil
+        pendingConsent = nil
+        if isReturningFocus { isReturningFocus = false }
+    }
+
+    /// The interaction is still the current one, in the mode it began in.
+    private func isCurrent(_ id: UInt64, mode: CommandMode) -> Bool {
+        id == interaction && !shutDown && command?.status.isActive == true && command?.status.mode == mode
+    }
+
+    // MARK: Requests
+
+    /// A typed request. Goes through the same path as a final transcript.
+    /// In Act, keyboard focus goes back to the target application first,
+    /// because every native step requires it to be frontmost.
+    func submit(_ text: String) async {
+        guard let command, command.status.isActive, !text.allSatisfy(\.isWhitespace) else { return }
+        let id = beginInteraction()
+        let mode = command.status.mode
+        notice = nil
+        consentPrompt = nil
+        lastRequest = text
+        command.supersedeRequest()
+        await withTargetFocus(id, mode: mode) {
+            consentCandidate = (text, id)
+            command.submit(text, modelFirst: modelFirst)
+        }
+    }
+
+    /// Push to talk changed phase (hold button or talk shortcut). Partial
+    /// speech never reaches the engine; only listening, release and the
+    /// final outcome do.
+    func voicePhaseChanged(from old: PushToTalkPhase, to new: PushToTalkPhase) {
+        if case (.idle, .listening) = (old, new) {
+            // A new press supersedes everything waiting, including an earlier
+            // press's transcript still waiting for the focus hand-back.
+            voicePress &+= 1
+            endInteraction()
+        }
+        guard let command, command.status.isActive else { return }
+        switch (old, new) {
+        case (.idle, .listening):
+            notice = nil
+            consentPrompt = nil
+            if command.status.state == .listening {
+                // The engine still listens for an earlier press whose outcome
+                // never arrived or was superseded: end that one, keeping this
+                // press's audio.
+                endingStaleListening = true
+                command.cancelListening()
+                endingStaleListening = false
+            }
+            command.beginListening()
+        case (.listening, .finalizing):
+            command.releaseListening()
+        default:
+            break
+        }
+    }
+
+    /// One outcome per press. A transcript is a request; a failure or
+    /// cancellation discards the draft. In Act the transcript waits for the
+    /// focus hand-back, inside the engine's finalization window.
+    ///
+    /// - Parameter press: The ``voicePress`` the outcome belongs to, read when
+    ///   it was delivered (nil: the current press). An outcome of an earlier
+    ///   press is discarded and never touches the current press's listening.
+    func receive(_ outcome: VoiceOutcome, press: UInt64? = nil) async {
+        guard let command, command.status.isActive else { return }
+        let press = press ?? voicePress
+        guard press == voicePress else {
+            if case .transcript = outcome {
+                notice = "A newer spoken request replaced this one, so it was discarded. Nothing was done."
+            }
+            return
+        }
+        guard case .transcript(let transcript) = outcome else {
+            endInteraction()
+            command.submitVoiceOutcome(outcome)
+            return
+        }
+        guard command.status.state == .listening else {
+            notice = "Swoop wasn't listening when the spoken request finished, so it was discarded. Nothing was done."
+            return
+        }
+        let id = beginInteraction()
+        let mode = command.status.mode
+        lastRequest = transcript.text
+        let handedBack = await withTargetFocus(id, mode: mode) {
+            guard press == voicePress, command.status.state == .listening else { return }
+            consentCandidate = (transcript.text, id)
+            command.submitVoiceOutcome(outcome, modelFirst: modelFirst)
+        }
+        // Shut down, or a newer press owns the engine's listening: touch nothing.
+        guard !shutDown, press == voicePress else { return }
+        guard !handedBack else { return }
+        if command.status.state == .listening { command.cancelListening() }
+        if id != interaction {
+            notice = "The spoken request was cancelled before it could be used. Nothing was done."
+        }
+    }
+
+    /// Escape in the panel: declines a consent card, or cancels the voice
+    /// draft, an approval or running work. Returns false when there is
+    /// nothing to cancel (the panel then treats Escape as Stop).
+    @discardableResult
+    func escape() -> Bool {
+        if consentPrompt != nil {
+            declineConsent()
+            return true
+        }
+        // A request still waiting for the focus hand-back is cancelled too.
+        let wasReturningFocus = isReturningFocus
+        endInteraction()
+        guard let command, command.status.isActive else { return wasReturningFocus }
+        guard escapeCancelsWork else { return wasReturningFocus }
+        command.escape()
+        return true
+    }
+
+    /// Whether Escape currently cancels something rather than stopping.
+    var escapeCancelsWork: Bool {
+        if consentPrompt != nil || isReturningFocus { return true }
+        guard let command else { return false }
+        let state = command.status.state
+        return command.hasQueuedAction || state == .listening || state == .awaitingApproval || state.isActing
+    }
+
+    /// Resumes exactly the interruption the user saw: a newer interruption,
+    /// a cancellation or any other change while focus is handed back makes it stale.
+    func resume() async {
+        guard let command, canResume else { return }
+        let id = beginInteraction()
+        let mode = command.status.mode
+        let generation = command.status.generation
+        notice = nil
+        await withTargetFocus(id, mode: mode) {
+            guard canResume, command.status.generation == generation else { return }
+            command.resume()
+        }
+    }
+
+    /// Resume is offered: the engine allows it and no replacement superseded that interruption.
+    var canResume: Bool {
+        guard let status = command?.status else { return false }
+        return status.allowsResume
+    }
+
+    /// Guide or Act. Act is offered only when every Act capability is
+    /// available; the engine re-checks and refuses otherwise.
+    func setMode(_ mode: CommandMode) {
+        guard let command, command.status.isActive, mode != command.status.mode else { return }
+        refreshAct()
+        if mode == .act, !act.isAvailable { return }
+        consentPrompt = nil
+        endInteraction()
+        command.setMode(mode)
+    }
+
+    // MARK: Approval and focus hand-back
+
+    /// Approves exactly `approval`, once. For a native action Swoop first
+    /// hands keyboard focus back to the target application (the panel
+    /// borrowed it for the click) and only approves once that application is
+    /// frontmost again. If it can't, the approval is rejected and nothing is
+    /// done. Payload approvals send the exact previewed bytes.
+    func approve(_ approval: CommandApproval) async {
+        guard let command, command.approval?.id == approval.id, !isReturningFocus else { return }
+        let id = beginInteraction()
+        let mode = command.status.mode
+        if case .action = approval.kind {
+            let handBack = await returnFocus(id)
+            // Expired, rejected, cancelled, superseded or replaced meanwhile: do nothing.
+            guard isCurrent(id, mode: mode), command.approval?.id == approval.id else { return }
+            guard handBack == .ready else {
+                command.reject(approval)
+                notice = handBackNotice(handBack)
+                return
+            }
+        }
+        command.approve(approval)
+    }
+
+    /// Keep watching until the command has armed its own gate. Submission
+    /// runs synchronously on the main actor, so a takeover during submission
+    /// can still cancel the work before any asynchronous effect starts.
+    @discardableResult
+    private func withTargetFocus(_ id: UInt64, mode: CommandMode, perform: () -> Void) async -> Bool {
+        guard isCurrent(id, mode: mode) else { return false }
+        guard mode == .act else {
+            perform()
+            return true
+        }
+        let gate = dependencies.gate
+        guard let watch = gate.beginHandBack() else {
+            notice = "Swoop can't detect the mouse and keyboard right now, so nothing was done. Try again."
+            return false
+        }
+        let handBack = await returnFocus(id, watch: watch)
+        let ready = isCurrent(id, mode: mode) && handBack == .ready && gate.handBackIsClear(watch)
+        if ready { perform() }
+        let clear = gate.endHandBack(watch)
+        guard id == interaction, !shutDown else { return false }
+        guard clear else {
+            if ready { command?.escape() }
+            notice = "You used the mouse or keyboard while Swoop was switching back to \(target.applicationName), so nothing was done."
+            return false
+        }
+        if handBack != .ready { notice = handBackNotice(handBack) }
+        return ready
+    }
+
+    /// How a focus hand-back ended.
+    private enum HandBack: Equatable {
+        case ready
+        /// The target application did not come to the front.
+        case notFrontmost
+        /// It did, but the selected window was not ready within the wait.
+        case notReady(AccessibilityHandBack)
+        /// The scope no longer verifies.
+        case failed(AccessibilityFailure)
+    }
+
+    /// Activates the target application, then waits (bounded) until its
+    /// selected window is focused and readable, or `watch` is taken over.
+    private func returnFocus(_ id: UInt64, watch: UInt64? = nil) async -> HandBack {
+        isReturningFocus = true
+        var handBack: HandBack = await dependencies.returnFocus(target.processID) ? .ready : .notFrontmost
+        if handBack == .ready, let status = dependencies.handBackStatus {
+            handBack = await waitUntilReady(id, watch: watch, status: status)
+        }
+        if id == interaction, isReturningFocus { isReturningFocus = false }
+        return handBack
+    }
+
+    private func waitUntilReady(
+        _ id: UInt64, watch: UInt64?,
+        status: @MainActor (AccessibilityGeometry) async -> Result<AccessibilityHandBack, AccessibilityFailure>
+    ) async -> HandBack {
+        let deadline = ContinuousClock.now + dependencies.handBackTimeout
+        while true {
+            let result = await status(AccessibilityGeometry(revision: geometryRevision, frame: windowFrame))
+            // Ended or taken over meanwhile: the caller discards whatever this says.
+            guard id == interaction, !shutDown, watch.map(dependencies.gate.handBackIsClear) ?? true else {
+                return .notReady(.focusUnknown)
+            }
+            let expired = ContinuousClock.now >= deadline
+            switch result {
+            case .success(.ready): return .ready
+            case .success(let reason): if expired { return .notReady(reason) }
+            // The window may still be settling after activation.
+            case .failure(.geometryChanged) where !expired: break
+            case .failure(let failure): return .failed(failure)
+            }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+    }
+
+    private func handBackNotice(_ handBack: HandBack) -> String {
+        let app = target.applicationName
+        return switch handBack {
+        case .ready, .notFrontmost, .notReady(.applicationInactive):
+            "Couldn't switch back to \(app), so nothing was done. Click its window, then try again."
+        case .notReady(.dialogFocused):
+            "A dialog or sheet in \(app) is in front of the selected window, so nothing was done. Close it, then try again."
+        case .notReady(.otherWindowFocused):
+            "Another \(app) window is in front of the selected window, so nothing was done. Click the selected window, then try again."
+        case .notReady(.focusUnknown), .notReady(.ready):
+            "Swoop couldn't tell what is focused in \(app), so nothing was done. Click the selected window, then try again."
+        case .failed:
+            "Swoop couldn't confirm the selected window in \(app), so nothing was done. Click its window, then try again."
+        }
+    }
+
+    func reject(_ approval: CommandApproval) {
+        endInteraction()
+        command?.reject(approval)
+    }
+
+    /// Seconds until `approval` expires, from the engine clock.
+    func secondsRemaining(for approval: CommandApproval) -> Int? {
+        guard let expiresAt = approval.expiresAt else { return nil }
+        let now = dependencies.clock.now()
+        guard expiresAt > now else { return 0 }
+        return Int((expiresAt - now + 999_999_999) / 1_000_000_000)
+    }
+
+    // MARK: Remote consent (one path, through CommandSession)
+
+    /// Allows remote help for this session, window, connection and model, then
+    /// sends the request the card showed through the command session. Images
+    /// are a separate opt-in and every image still needs its own approval.
+    /// `reviewingText` (the card's default) shows every text-only payload of
+    /// this consent for approval before it is sent; off sends text directly.
+    func allowRemoteAndSend(_ prompt: ConsentPrompt, allowingImages: Bool, reviewingText: Bool = true) async {
+        guard let command, consentPrompt == prompt, !grantingConsent else { return }
+        grantingConsent = true
+        defer { grantingConsent = false }
+        // The visual card grants exactly one thing: images, which also need
+        // Screen Recording now. Without both the card stays and nothing is granted.
+        if prompt.purpose == .visualFallback {
+            refreshCapabilities()
+            guard allowingImages, prompt.imagesAvailable else { return }
+            guard visualCapture == .available else {
+                notice = PayloadImageWithholding.screenRecordingRequired.message
+                return
+            }
+        }
+        let id = beginInteraction()
+        let mode = command.status.mode
+        consentPrompt = nil
+        // The card must bind exactly the pair the user saw.
+        guard command.remote.selection?.binds(prompt.selection) == true,
+              command.remote.connection?.id == prompt.connection.id else {
+            notice = "The connection changed while permission was shown. Nothing was sent."
+            return
+        }
+        do throws(ProviderFailure) {
+            try await command.grantConsent(prompt.offer, allowingImages: allowingImages && prompt.imagesAvailable,
+                                           reviewingText: reviewingText)
+        } catch {
+            notice = "Remote help was not allowed: \(error.userMessage) Nothing was sent."
+            return
+        }
+        guard !shutDown, command.status.isActive else { return }
+        // The selection may have changed while consent was being recorded:
+        // consent must cover exactly what the card showed, or nothing.
+        guard command.remote.selection?.binds(prompt.selection) == true, command.remote.connection?.id == prompt.connection.id,
+              connections?.selection?.binds(prompt.selection) == true else {
+            await command.revokeConsent()
+            notice = "The connection changed while permission was shown. Nothing was sent."
+            return
+        }
+        guard isCurrent(id, mode: mode) else { return }
+        lastRequest = prompt.request
+        command.supersedeRequest()
+        await withTargetFocus(id, mode: mode) {
+            command.submit(prompt.request, modelFirst: prompt.modelFirst)
+        }
+    }
+
+    /// Keep Local: nothing is sent and no consent is recorded.
+    func declineConsent() {
+        guard consentPrompt != nil else { return }
+        consentPrompt = nil
+        notice = "Kept local. Nothing was sent."
+    }
+
+    /// Withdraws remote help for this session. Pending remote work is cancelled.
+    func revokeConsent() async {
+        guard let command else { return }
+        endInteraction()
+        consentPrompt = nil
+        await command.revokeConsent()
+        notice = "Remote help permission was withdrawn for this session."
+    }
+
+    // MARK: Privacy
+
+    /// The user changed the excluded apps in Settings. Applied synchronously:
+    /// the privacy guard holds the new list before this returns, so no later
+    /// remote step, field read or typing step passes under the old one. If
+    /// this target became excluded, the session ends at once, releasing its
+    /// scope, approvals, highlights, consent and remote work; a new session
+    /// on it stays local.
+    func exclusionsChanged(_ identifiers: Set<String>) {
+        guard let privacy = dependencies.privacy, !shutDown else { return }
+        let before = privacy.targetRefusal
+        let after = privacy.updateUserExclusions(identifiers)
+        privacyNotice = after?.message
+        guard before == nil, after != nil else {
+            if before != after {
+                endInteraction()
+                enqueueRemoteSync()
+            }
+            return
+        }
+        consentPrompt = nil
+        shutdown()
+        finish(.permissionRevoked, message: "The session ended because \(target.applicationName) is now excluded. Nothing more was sent.")
+    }
+
+    /// A remote step was refused for privacy (see ``SessionPrivacyRefusal``).
+    private func privacyRefused(_ refusal: SessionPrivacyRefusal) {
+        guard !shutDown else { return }
+        notice = refusal.message
+    }
+
+    // MARK: Window identity and geometry
+
+    /// Re-reads the selected window. A closed window or a new owner ends the
+    /// session; a move or resize starts a new geometry revision so stale
+    /// highlights, approvals and proposals are rejected.
+    /// A frame the Accessibility scope did not accept (AX lagging the window
+    /// server, a window briefly missing) is offered again, under a new
+    /// revision, on the next refresh until the scope takes it.
+    func refreshTarget() async {
+        guard let command, !shutDown, command.status.isActive else { return }
+        let current = await dependencies.lookupWindow(target.windowNumber)
+        guard !shutDown, command.status.isActive else { return }
+        guard let current, current.processID == target.processID else {
+            pendingEndReason = .targetLost
+            endInteraction()
+            command.targetLost()
+            return
+        }
+        refreshCapabilities(onScreen: current.isOnScreen)
+        // The command session retries a refused frame itself: once the scope
+        // holds the current revision there is nothing left to offer.
+        if geometryPending, dependencies.accessibility.currentScope?.geometry.revision == geometryRevision {
+            geometryPending = false
+        }
+        defer { placementChanged() }
+        guard current.bounds != windowFrame || geometryPending else { return }
+        if windowFrame != current.bounds { windowFrame = current.bounds }
+        geometryRevision &+= 1
+        let revision = geometryRevision
+        placementChanged()
+        await command.updateGeometry(AccessibilityGeometry(revision: revision, frame: current.bounds))
+        guard revision == geometryRevision, !shutDown else { return }
+        geometryPending = dependencies.accessibility.currentScope?.geometry.revision != revision
+    }
+
+    /// Hides the highlight while the window is off screen, its frame is not
+    /// in the scope yet or the highlight belongs to an older frame. Never
+    /// shows one again: only the engine's next highlight does.
+    private func placementChanged() {
+        updateVisibleHighlight(visibleHighlight)
+    }
+
+    private func updateVisibleHighlight(_ highlight: CommandHighlight?) {
+        // A request can resync Accessibility before the next window poll.
+        // Only a new highlight for the accepted frame may become visible.
+        let placeable = appInputs.targetOnScreen && dependencies.accessibility.currentScope?.geometry.revision == geometryRevision
+        let next = highlight.flatMap { placeable && $0.geometryRevision == geometryRevision ? $0 : nil }
+        if next != visibleHighlight { visibleHighlight = next }
+    }
+
+    /// Re-reads the app-owned capability rows (voice, shortcut, screen
+    /// recording, overlay) and reports a change to the engine.
+    func refreshCapabilities(onScreen: Bool? = nil) {
+        guard let command, !shutDown, command.status.isActive else { return }
+        var inputs = dependencies.capabilityInputs()
+        inputs.targetOnScreen = onScreen ?? appInputs.targetOnScreen
+        guard inputs != appInputs else { return refreshAct() }
+        appInputs = inputs
+        command.updateCapabilities(inputs.snapshot)
+        refreshAct()
+    }
+
+    // MARK: Private
+
+    private func observe() {
+        guard let command else { return }
+        command.onDecision = { [weak self] decision in self?.decided(decision) }
+        command.onCancelAudio = { [weak self] in
+            guard let self, !self.endingStaleListening else { return }
+            self.onCancelAudio?()
+        }
+        command.$status
+            .sink { [weak self] status in
+                // `$status` publishes before the property changes; use the value.
+                MainActor.assumeIsolated { self?.statusChanged(status) }
+            }
+            .store(in: &cancellables)
+        command.$remote
+            .sink { [weak self] remote in
+                MainActor.assumeIsolated { self?.remoteChanged(remote) }
+            }
+            .store(in: &cancellables)
+        command.$highlight
+            .sink { [weak self] highlight in
+                MainActor.assumeIsolated { self?.updateVisibleHighlight(highlight) }
+            }
+            .store(in: &cancellables)
+        guard let connections else { return }
+        connections.$selection
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.endInteraction()
+                    self?.enqueueRemoteSync()
+                }
+            }
+            .store(in: &cancellables)
+        connections.$planAccounts
+            .dropFirst()
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.enqueueRemoteSync() }
+            }
+            .store(in: &cancellables)
+        connections.invalidations
+            .sink { [weak self] invalidation in
+                MainActor.assumeIsolated { self?.connectionInvalidated(invalidation) }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func statusChanged(_ status: CommandStatus) {
+        guard !shutDown, !starting else { return }
+        if status.mode != observedMode {
+            observedMode = status.mode
+            endInteraction()
+        }
+        if status.isActive {
+            wasActive = true
+        } else if wasActive {
+            wasActive = false
+            finish(pendingEndReason ?? Self.endReason(status), message: status.message, effectUncertain: status.effectUncertain)
+            return
+        }
+        refreshAct()
+    }
+
+    /// The engine's answer to the request just submitted, as one whole
+    /// decision (`status` is published field by field). If it is
+    /// "unrecognized" and remote help could answer it, offer the consent card
+    /// for exactly that text, once.
+    private func decided(_ decision: CommandDecision) {
+        guard let candidate = consentCandidate, !decision.isStale, !Self.notAnAnswer.contains(decision.reason),
+              Self.answers.contains(decision.effect) else { return }
+        consentCandidate = nil
+        let request = candidate.request
+        guard candidate.interaction == interaction, consentPrompt == nil, let command else { return }
+        if Self.offersVisualFallback(decision) { return offerVisualFallback(candidate, remote: command.remote) }
+        // Already consented: text the provider layer can never accept failed
+        // before anything was sent. The core can only call that an
+        // unsupported capability; say what it was.
+        if decision.effect == .explain, decision.reason == .providerUnsupportedCapability,
+           let problem = CommandRemoteInstructionProblem(request: request) {
+            notice = problem.message
+            return
+        }
+        guard decision.effect == .explain, decision.reason == .unrecognized else { return }
+        guard command.remote.isAvailable else {
+            if modelFirst { notice = "Choose a verified model or turn off model interpretation. Nothing was sent." }
+            return
+        }
+        guard !command.remote.consentsToText else { return }
+        // Never ask to allow a send that would be refused: say why instead.
+        if let problem = CommandRemoteInstructionProblem(request: request) {
+            notice = problem.message
+            return
+        }
+        guard let offer = command.remote.consentOffer else {
+            // Withdrawn while a provider change runs: offer the card once it is re-issued.
+            pendingConsent = (candidate.request, candidate.interaction, .text)
+            return
+        }
+        lastPrompt &+= 1
+        consentPrompt = ConsentPrompt(id: lastPrompt, request: request, offer: offer, modelFirst: modelFirst)
+    }
+
+    /// Shows a waiting consent card once the offer is re-issued. Remote help
+    /// becoming unavailable or consented, or a newer interaction, drops it.
+    /// `$remote` publishes before the property changes: `remote` is the new value.
+    private func remoteChanged(_ remote: CommandRemoteState) {
+        guard let pending = pendingConsent else { return }
+        let consented = pending.purpose == .visualFallback ? remote.consentsToImages : remote.consentsToText
+        guard pending.interaction == interaction, !shutDown, consentPrompt == nil, remote.isAvailable, !consented else {
+            pendingConsent = nil
+            return
+        }
+        guard let offer = remote.consentOffer else { return }
+        pendingConsent = nil
+        switch pending.purpose {
+        case .text:
+            lastPrompt &+= 1
+            consentPrompt = ConsentPrompt(id: lastPrompt, request: pending.request, offer: offer, modelFirst: modelFirst)
+        case .visualFallback:
+            offerVisualFallback((pending.request, pending.interaction), remote: remote)
+        }
+    }
+
+    /// Only "find the settings icon" (the one request the core may answer from
+    /// pixels) that found no labeled control in a complete Accessibility
+    /// snapshot. A missing capability, an incomplete or unreadable window, an
+    /// ambiguous or hidden match and every other request are not eligible.
+    static func offersVisualFallback(_ decision: CommandDecision) -> Bool {
+        decision.effect == .explain && decision.reason == .notFound && decision.intent == .findSettings
+            && decision.capability == nil
+    }
+
+    /// Offers one image of this window for the settings request, or explains
+    /// why visual help can't be offered. Remote help must be available with a
+    /// model verified for images; a visible password field, secure input or an
+    /// unchecked window refuse it. Screen Recording is explained on the card.
+    /// An offer withdrawn while a provider change runs is retried once it is re-issued.
+    private func offerVisualFallback(_ candidate: (request: String, interaction: UInt64), remote: CommandRemoteState) {
+        let request = candidate.request
+        guard remote.isAvailable, !remote.consentsToImages, let offer = remote.consentOffer else {
+            if remote.isAvailable, !remote.consentsToImages {
+                pendingConsent = (request, candidate.interaction, .visualFallback)
+            } else if remote.consentsToImages, readVisualCapture() != .available {
+                // Images already allowed: only Screen Recording can have kept the core text-only.
+                notice = PayloadImageWithholding.screenRecordingRequired.message
+            }
+            return
+        }
+        guard offer.imagesAvailable else {
+            notice = "Visual help needs a model verified for images. This one isn't, so nothing was sent."
+            return
+        }
+        if let refusal = dependencies.privacy?.remoteRefusal {
+            notice = PayloadImageWithholding.privacy(refusal).message
+            return
+        }
+        readVisualCapture()
+        lastPrompt &+= 1
+        consentPrompt = ConsentPrompt(id: lastPrompt, request: request, offer: offer, purpose: .visualFallback)
+    }
+
+    /// Screen Recording as of now, read without prompting. Runs inside an
+    /// engine decision, so it updates only what the card shows; the engine
+    /// hears about a change through ``refreshCapabilities(onScreen:)``.
+    @discardableResult
+    private func readVisualCapture() -> CapabilityStatus {
+        let capture = dependencies.capabilityInputs().snapshot[.visualCapture]
+        if visualCapture != capture { visualCapture = capture }
+        return capture
+    }
+
+    /// The image source withheld the image for the payload of `withheld.generation`.
+    private func imageWasWithheld(_ withheld: PayloadImageLedger.Withheld) {
+        guard !shutDown, command?.status.generation == withheld.generation else { return }
+        imageWithheld = withheld
+    }
+
+    private static let answers: Set<CommandEffect> = [
+        .highlight, .clarify, .explain, .complete, .requestApproval, .preparePayload, .interrupted, .ended,
+    ]
+
+    /// Decisions that clear the way for a request (Escape of earlier work,
+    /// bookkeeping) rather than answer it.
+    private static let notAnAnswer: Set<CommandReason> = [
+        .none, .approvalRejected, .interrupted, .listeningCancelled, .listeningStarted, .stopped, .modeChanged,
+        .consentChanged, .sessionStarted, .staleResultIgnored, .resumed,
+    ]
+
+    private func finish(_ reason: ScopeEndReason, message: String, effectUncertain: Bool? = nil) {
+        guard endReason == nil else { return }
+        endReason = reason
+        endInteraction()
+        pollTask?.cancel()
+        pollTask = nil
+        consentPrompt = nil
+        onEnded?(reason, message, effectUncertain ?? (command?.status.effectUncertain == true))
+    }
+
+    static func endReason(_ status: CommandStatus) -> ScopeEndReason {
+        switch (status.reason, status.capability) {
+        case (.targetLost, _), (_, .targetSelection?): .targetLost
+        case (.captureRevoked, _), (.capabilityLost, .visualCapture?): .captureLost
+        case (.capabilityLost, _), (.missingCapability, _): .permissionRevoked
+        default: .userStop
+        }
+    }
+
+    /// Publishes only a change, so idle polling never re-renders the panel.
+    private func refreshAct() {
+        let report = command?.target == nil ? nil : dependencies.accessibility.latestReport
+        let next = ActAvailability(app: appInputs.snapshot, report: report, takeover: dependencies.takeover?.status ?? .unsupported)
+        if next != act { act = next }
+        let capture = appInputs.snapshot[.visualCapture]
+        if visualCapture != capture { visualCapture = capture }
+    }
+
+    private func startPolling() {
+        pollTask?.cancel()
+        guard let interval = dependencies.pollInterval else { return }
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self else { return }
+                await self.refreshTarget()
+            }
+        }
+    }
+
+    // MARK: Remote selection
+
+    private func connectionInvalidated(_ invalidation: ConnectionInvalidation) {
+        endInteraction()
+        consentPrompt = nil
+        notice = invalidation.message
+        if let id = invalidation.connectionID, let connections {
+            switch invalidation.reason {
+            case .signedOut:
+                // Sent before the account summary changes: hold the old one as signed out.
+                signingOut.updateValue(connections.planAccounts[id], forKey: id)
+            case .signedIn:
+                signingOut.removeValue(forKey: id)
+            default:
+                break
+            }
+        }
+        let previous = remoteTail
+        remoteTail = Task { [weak self] in
+            await previous?.value
+            guard let self, let command = self.command, !self.shutDown else { return }
+            // The service already ended the coordinator's scope. Clear the
+            // engine's consent too (a re-sign-in keeps the same IDs), return
+            // to Guide and report the new selection. Nothing is resent.
+            await command.revokeConsent()
+            if command.status.mode == .act { command.setMode(.guide) }
+            await self.syncRemote()
+        }
+    }
+
+    private func enqueueRemoteSync() {
+        let previous = remoteTail
+        remoteTail = Task { [weak self] in
+            await previous?.value
+            await self?.syncRemote()
+        }
+    }
+
+    /// Reports the connection and model to the session. Selecting nothing
+    /// keeps every request local.
+    func syncRemote() async {
+        guard let command, let connections, !shutDown else { return }
+        // A persisted selection whose service this build may not contact is
+        // treated as no selection: nothing can be consented to or sent.
+        // An excluded or unidentified target is never offered remote help.
+        let excluded = dependencies.privacy.map { $0.targetRefusal != nil } ?? false
+        let connection = excluded ? nil : connections.selectedConnection.flatMap { connections.allowsNetwork($0) ? $0 : nil }
+        let selection = connection == nil ? nil : connections.selection
+        let signedIn = connection.map { !isSigningOut($0.id, connections: connections) && Self.isSignedIn($0, connections: connections) }
+            ?? false
+        await command.selectModel(connection, selection, signedIn: signedIn)
+        if let prompt = consentPrompt, command.remote.selection?.binds(prompt.selection) != true || !command.remote.isAvailable {
+            consentPrompt = nil
+        }
+    }
+
+    /// Signed out from this session's view until the account summary seen at
+    /// the sign-out changes (it then speaks for itself).
+    private func isSigningOut(_ id: ConnectionID, connections: ConnectionsController) -> Bool {
+        guard let before = signingOut[id] else { return false }
+        guard connections.planAccounts[id] == before else {
+            signingOut.removeValue(forKey: id)
+            return false
+        }
+        return true
+    }
+
+    /// API key and scripted connections hold a credential while they exist.
+    /// A plan connection is usable when signed in with plan usage granted;
+    /// before settings have read the Keychain this is unknown, and the
+    /// provider reports a missing credential explicitly if it is absent.
+    static func isSignedIn(_ connection: ProviderConnection, connections: ConnectionsController) -> Bool {
+        guard connection.kind == .chatGPTPlan else { return true }
+        guard let summary = connections.planAccounts[connection.id] else { return true }
+        return summary.isSignedIn && summary.planUsageEnabled
+    }
+
+    // MARK: Testing support
+
+    /// Waits for queued remote selection updates.
+    func settleRemote() async {
+        while let tail = remoteTail {
+            await tail.value
+            if remoteTail == tail { return }
+        }
+    }
+}
+
+extension CommandStatus {
+    static let uncertainActionNotice = "The last action may have taken effect. Check the window before trying again."
+
+    var allowsResume: Bool {
+        state == .interrupted && canResume && !effectUncertain
+    }
+}

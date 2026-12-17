@@ -50,6 +50,24 @@ struct CoreBridgeTests {
         #expect(CoreEngine.linkedABIVersion == CoreEngine.expectedABIVersion)
     }
 
+    @Test("Command layouts and version match the portable engine")
+    func commandLayoutsMatch() {
+        func check<T>(_ type: T.Type, _ tag: Int32) {
+            #expect(swoop_commands_struct_size(UInt32(tag)) == MemoryLayout<T>.size)
+            #expect(swoop_commands_struct_align(UInt32(tag)) == MemoryLayout<T>.alignment)
+        }
+        #expect(swoop_commands_abi_version() == UInt32(SWOOP_COMMANDS_ABI_VERSION))
+        check(SwoopCommandsConfig.self, SWOOP_CMD_STRUCT_CONFIG)
+        check(SwoopCommandRect.self, SWOOP_CMD_STRUCT_RECT)
+        check(SwoopCommandDecision.self, SWOOP_CMD_STRUCT_DECISION)
+        check(SwoopCommandElement.self, SWOOP_CMD_STRUCT_ELEMENT)
+        check(SwoopCommandSnapshot.self, SWOOP_CMD_STRUCT_SNAPSHOT)
+        check(SwoopCommandFacts.self, SWOOP_CMD_STRUCT_FACTS)
+        check(SwoopCommandProposal.self, SWOOP_CMD_STRUCT_PROPOSAL)
+        check(SwoopRemoteSelection.self, SWOOP_CMD_STRUCT_REMOTE_SELECTION)
+        check(SwoopCommandImage.self, SWOOP_CMD_STRUCT_IMAGE)
+    }
+
     @Test("Repeated create and destroy")
     func repeatedLifecycle() throws {
         for _ in 0..<2_000 {

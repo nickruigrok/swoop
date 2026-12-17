@@ -6,6 +6,7 @@ bundle=${1:?expected an app bundle}
 fail() { echo "package check failed: $*" >&2; exit 1; }
 
 [[ -f "$bundle/Contents/MacOS/Swoop" ]] || fail "missing executable"
+cmp -s "$(dirname "$0")/../LICENSE" "$bundle/Contents/Resources/LICENSE" || fail "missing or incorrect license"
 unexpected=$(find "$bundle" -iname '*fixture*' -o -iname '*baseline*') || fail "cannot enumerate bundle"
 [[ -z "$unexpected" ]] || fail "fixture or baseline files inside Swoop.app"
 

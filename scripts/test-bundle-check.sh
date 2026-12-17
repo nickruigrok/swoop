@@ -3,7 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 bundle=$(mktemp -d)
 trap 'rm -rf "$bundle"' EXIT
-mkdir -p "$bundle/Contents/MacOS"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+cp ../LICENSE "$bundle/Contents/Resources/LICENSE"
 binary="$bundle/Contents/MacOS/Swoop"
 printf 'Swoop\0' > "$binary"
 ./check-bundle.sh "$bundle"
@@ -14,6 +15,9 @@ expect_rejection() {
         exit 1
     fi
 }
+printf 'wrong license' > "$bundle/Contents/Resources/LICENSE"
+expect_rejection 'incorrect license'
+cp ../LICENSE "$bundle/Contents/Resources/LICENSE"
 touch "$bundle/Fixture.txt"
 expect_rejection 'fixture filename'
 rm "$bundle/Fixture.txt"

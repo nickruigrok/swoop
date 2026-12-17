@@ -11,6 +11,7 @@
 use std::collections::VecDeque;
 
 use crate::geometry::{ObservationTransform, PixelRect, union_area};
+use crate::saturating_u32;
 
 /// Maximum regions retained per consumer after merging.
 pub const MAX_REGIONS: usize = 16;
@@ -39,6 +40,7 @@ pub enum FrameStatus {
 }
 
 impl FrameStatus {
+    #[must_use]
     pub fn from_raw(raw: u32) -> Option<Self> {
         Some(match raw {
             1 => Self::Complete,
@@ -65,6 +67,7 @@ pub enum DamageKind {
 }
 
 impl DamageKind {
+    #[must_use]
     pub fn from_raw(raw: u32) -> Option<Self> {
         Some(match raw {
             1 => Self::Known,
@@ -161,6 +164,7 @@ pub enum Consumer {
 pub const CONSUMER_COUNT: usize = 2;
 
 impl Consumer {
+    #[must_use]
     pub fn from_raw(raw: u32) -> Option<Self> {
         match raw {
             0 => Some(Self::Verifier),
@@ -248,6 +252,7 @@ pub enum ConsumeOutcome {
 }
 
 impl ConsumeOutcome {
+    #[must_use]
     pub fn from_raw(raw: u32) -> Option<Self> {
         match raw {
             1 => Some(Self::Processed),
@@ -293,18 +298,22 @@ pub struct DamageSet {
 }
 
 impl DamageSet {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         !self.full && self.regions.is_empty()
     }
 
+    #[must_use]
     pub fn is_full(&self) -> bool {
         self.full
     }
 
+    #[must_use]
     pub fn regions(&self) -> &[PixelRect] {
         &self.regions
     }
@@ -344,6 +353,7 @@ impl DamageSet {
     }
 
     /// True if every pixel of `rect` is covered.
+    #[must_use]
     pub fn covers(&self, rect: &PixelRect) -> bool {
         if self.full || rect.is_empty() {
             return true;
@@ -400,7 +410,7 @@ impl DamageSet {
     }
 }
 
-/// Tunable thresholds for observation decisions. Defaults follow the plan.
+/// Tunable thresholds for observation decisions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ObservationConfig {
     /// Quiet period after which motion counts as settled.
@@ -551,6 +561,44 @@ struct FrameRef {
     time_ns: u64,
 }
 
+/// One complete frame's damage, clipped to the content rectangle.
+#[derive(Debug)]
+struct ClippedDamage {
+    /// `None` when the whole content counts as changed.
+    rects: Option<Vec<PixelRect>>,
+    /// The damage was unknown: a conservative full candidate, not motion.
+    unknown: bool,
+    /// [`frame_flags`] describing how the damage was treated.
+    flags: u32,
+}
+
+impl ClippedDamage {
+    fn new(kind: DamageKind, damage: &[PixelRect], content: &PixelRect) -> Self {
+        let (rects, unknown, flags) = match kind {
+            DamageKind::Known if damage.len() > MAX_PRECISE_DAMAGE_RECTS => {
+                (None, false, frame_flags::CONSERVATIVE_FULL)
+            }
+            DamageKind::Known => (
+                Some(
+                    damage
+                        .iter()
+                        .filter_map(|r| r.intersection(content))
+                        .collect(),
+                ),
+                false,
+                0,
+            ),
+            DamageKind::Unknown => (None, true, frame_flags::UNKNOWN_DAMAGE),
+            DamageKind::Full => (None, false, 0),
+        };
+        Self {
+            rects,
+            unknown,
+            flags,
+        }
+    }
+}
+
 /// Observation state for one scope (target and geometry revision).
 #[derive(Debug)]
 pub(crate) struct Observer {
@@ -658,13 +706,7 @@ impl Observer {
         damage: &[PixelRect],
         transform: &ObservationTransform,
     ) -> FrameDecision {
-        if self
-            .last_sequence
-            .is_some_and(|last| frame.sequence <= last)
-            || self
-                .last_capture_time
-                .is_some_and(|last| frame.capture_time_ns < last)
-        {
+        if self.is_out_of_order(frame) {
             self.stats.frames_stale += 1;
             return FrameDecision::simple(FrameDisposition::Stale, self.motion.state(), 0);
         }
@@ -679,34 +721,8 @@ impl Observer {
         if gap {
             flags |= frame_flags::SEQUENCE_GAP | frame_flags::FULL_REFRESH_REQUIRED;
         }
-
-        match frame.status {
-            FrameStatus::Idle => {
-                self.stats.frames_idle += 1;
-                if gap {
-                    // Lost samples may have carried changes; the retained pixels
-                    // can no longer be trusted as current.
-                    self.discontinuity();
-                    return FrameDecision::simple(
-                        FrameDisposition::Discontinuity,
-                        self.motion.state(),
-                        flags,
-                    );
-                }
-                return FrameDecision::simple(FrameDisposition::Idle, self.motion.state(), 0);
-            }
-            FrameStatus::Blank
-            | FrameStatus::Suspended
-            | FrameStatus::Started
-            | FrameStatus::Stopped => {
-                self.discontinuity();
-                return FrameDecision::simple(
-                    FrameDisposition::Discontinuity,
-                    self.motion.state(),
-                    flags | frame_flags::FULL_REFRESH_REQUIRED,
-                );
-            }
-            FrameStatus::Complete => {}
+        if let Some(decision) = self.submit_without_content(frame.status, gap, flags) {
+            return decision;
         }
 
         self.stats.frames_complete += 1;
@@ -735,41 +751,16 @@ impl Observer {
         }
 
         let content = transform.content;
-        let mut unknown = false;
-        let clipped: Option<Vec<PixelRect>> = match frame.damage {
-            DamageKind::Known if damage.len() > MAX_PRECISE_DAMAGE_RECTS => {
-                flags |= frame_flags::CONSERVATIVE_FULL;
-                None
-            }
-            DamageKind::Known => Some(
-                damage
-                    .iter()
-                    .filter_map(|r| r.intersection(&content))
-                    .collect(),
-            ),
-            DamageKind::Unknown => {
-                flags |= frame_flags::UNKNOWN_DAMAGE;
-                unknown = true;
-                None
-            }
-            DamageKind::Full => None,
-        };
-
-        let (changed_regions, changed_area) = match &clipped {
-            Some(rects) => (rects.len() as u32, union_area(rects)),
+        let clipped = ClippedDamage::new(frame.damage, damage, &content);
+        flags |= clipped.flags;
+        let (changed_regions, changed_area) = match &clipped.rects {
+            Some(rects) => (saturating_u32(rects.len()), union_area(rects)),
             None => (1, content.area()),
         };
-
-        for consumer in self.consumers.iter_mut().filter(|c| c.attached) {
-            match &clipped {
-                Some(rects) => rects.iter().for_each(|r| consumer.pending.add(*r)),
-                None => consumer.pending.mark_full(),
-            }
-            consumer.pending_unknown |= unknown;
-        }
+        self.accumulate(&clipped);
 
         // Unknown damage is a conservative full candidate, not evidence of motion.
-        if continuous && !unknown {
+        if continuous && !clipped.unknown {
             let sizeable = transform
                 .points_squared_to_pixels(self.config.sizeable_points_squared)
                 .min(content.area() * self.config.sizeable_window_basis_points / 10_000)
@@ -796,6 +787,68 @@ impl Observer {
             changed_regions,
             changed_area,
             flags,
+        }
+    }
+
+    /// A frame that repeats or precedes the last accepted sequence or time.
+    fn is_out_of_order(&self, frame: &FrameInfo) -> bool {
+        self.last_sequence
+            .is_some_and(|last| frame.sequence <= last)
+            || self
+                .last_capture_time
+                .is_some_and(|last| frame.capture_time_ns < last)
+    }
+
+    /// Decides a frame that carries no new content, or returns `None` for a
+    /// complete frame.
+    fn submit_without_content(
+        &mut self,
+        status: FrameStatus,
+        gap: bool,
+        flags: u32,
+    ) -> Option<FrameDecision> {
+        match status {
+            FrameStatus::Idle => {
+                self.stats.frames_idle += 1;
+                if gap {
+                    // Lost samples may have carried changes; the retained pixels
+                    // can no longer be trusted as current.
+                    self.discontinuity();
+                    return Some(FrameDecision::simple(
+                        FrameDisposition::Discontinuity,
+                        self.motion.state(),
+                        flags,
+                    ));
+                }
+                Some(FrameDecision::simple(
+                    FrameDisposition::Idle,
+                    self.motion.state(),
+                    0,
+                ))
+            }
+            FrameStatus::Blank
+            | FrameStatus::Suspended
+            | FrameStatus::Started
+            | FrameStatus::Stopped => {
+                self.discontinuity();
+                Some(FrameDecision::simple(
+                    FrameDisposition::Discontinuity,
+                    self.motion.state(),
+                    flags | frame_flags::FULL_REFRESH_REQUIRED,
+                ))
+            }
+            FrameStatus::Complete => None,
+        }
+    }
+
+    /// Adds one frame's damage to every attached consumer's pending set.
+    fn accumulate(&mut self, clipped: &ClippedDamage) {
+        for consumer in self.consumers.iter_mut().filter(|c| c.attached) {
+            match &clipped.rects {
+                Some(rects) => rects.iter().for_each(|r| consumer.pending.add(*r)),
+                None => consumer.pending.mark_full(),
+            }
+            consumer.pending_unknown |= clipped.unknown;
         }
     }
 
@@ -972,8 +1025,8 @@ mod tests {
             self.0 >> 33
         }
 
-        fn below(&mut self, bound: u64) -> u64 {
-            self.next() % bound
+        fn below(&mut self, bound: u32) -> u32 {
+            u32::try_from(self.next() % u64::from(bound)).unwrap()
         }
     }
 
@@ -1006,12 +1059,12 @@ mod tests {
         for _ in 0..300 {
             let mut set = DamageSet::new();
             let mut added = Vec::new();
-            for _ in 0..rng.below(60) + 1 {
+            for _ in 0..=rng.below(60) {
                 let rect = PixelRect::new(
-                    rng.below(1500) as i32,
-                    rng.below(900) as i32,
-                    rng.below(120) as u32,
-                    rng.below(120) as u32,
+                    rng.below(1500).cast_signed(),
+                    rng.below(900).cast_signed(),
+                    rng.below(120),
+                    rng.below(120),
                 );
                 set.add(rect);
                 added.push(rect);
@@ -1036,7 +1089,7 @@ mod tests {
         set.mark_full();
         set.add(PixelRect::new(5, 5, 1, 1));
         assert!(set.is_full());
-        assert!(set.regions().is_empty());
+        assert_eq!(set.regions(), []);
         let mut other = DamageSet::new();
         other.merge(&set);
         assert!(other.is_full());

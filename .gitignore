@@ -16,12 +16,23 @@ apps/macos/Config/Local.xcconfig
 .DS_Store
 
 # Local notes and measurements
-/docs/
-/benchmarks/
+docs/
+benchmarks/
+*.mdx
+*.markdown
+*.rst
 *.md
-!README.md
-!CONTRIBUTING.md
-!SECURITY.md
-!CODE_OF_CONDUCT.md
-!AGENTS.md
-!.github/PULL_REQUEST_TEMPLATE.md
+!/README.md
+!/CONTRIBUTING.md
+!/SECURITY.md
+!/CODE_OF_CONDUCT.md
+!/AGENTS.md
+!/.github/PULL_REQUEST_TEMPLATE.md
+
+# Local secrets and signing material
+.env
+.env.*
+*.p12
+*.pfx
+*.pem
+*.key

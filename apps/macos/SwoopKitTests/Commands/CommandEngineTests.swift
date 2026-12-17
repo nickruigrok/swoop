@@ -1,0 +1,186 @@
+import CSwoopCore
+import CoreGraphics
+import Foundation
+import Testing
+@testable import SwoopKit
+
+@Suite("Command engine bridge")
+struct CommandEngineTests {
+    @Test("The linked core speaks the command ABI this app was built for")
+    func abiVersion() throws {
+        #expect(CommandEngine.linkedABIVersion == CommandEngine.expectedABIVersion)
+        #expect(CommandEngine.expectedABIVersion == 8)
+        _ = try CommandEngine()
+    }
+
+    @Test("Swift tags match the header")
+    func tags() {
+        #expect(CommandEffect.ended.rawValue == UInt32(SWOOP_CMD_EFFECT_ENDED))
+        #expect(CommandState.interrupted.rawValue == UInt32(SWOOP_CMD_STATE_INTERRUPTED))
+        #expect(CommandReason.valueUnreadable.rawValue == UInt32(SWOOP_CMD_REASON_VALUE_UNREADABLE))
+        #expect(CommandReason.providerMissingCredentials.rawValue
+                == UInt32(SWOOP_CMD_REASON_PROVIDER_BASE) + UInt32(SWOOP_CMD_PROVIDER_MISSING_CREDENTIALS))
+        #expect(CommandAction.insertText.rawValue == UInt32(SWOOP_CMD_ACTION_INSERT_TEXT))
+        #expect(CommandCleanup.discardApproval.rawValue == UInt32(SWOOP_CMD_CLEANUP_DISCARD_APPROVAL))
+        #expect(CommandDecisionFlags.uncertainEffect.rawValue == UInt32(SWOOP_CMD_FLAG_UNCERTAIN_EFFECT))
+        #expect(CommandProviderFailure.missingCredentials.rawValue == UInt32(SWOOP_CMD_PROVIDER_MISSING_CREDENTIALS))
+        #expect(AccessibilityRole.scrollArea.rawValue == UInt32(SWOOP_CMD_ROLE_SCROLL_AREA))
+        #expect(AccessibilityActions.insertText.rawValue == UInt32(SWOOP_CMD_ACTIONS_INSERT_TEXT))
+        #expect(ObservedInputDestination.unknown.rawValue == UInt32(SWOOP_CMD_DESTINATION_UNKNOWN))
+    }
+
+    @Test("Decisions decode; an unknown tag is rejected instead of acted on")
+    func decoding() throws {
+        var raw = SwoopCommandDecision()
+        raw.effect = UInt32(SWOOP_CMD_EFFECT_HIGHLIGHT)
+        raw.reason = UInt32(SWOOP_CMD_REASON_LOCATED)
+        raw.state = UInt32(SWOOP_CMD_STATE_READY)
+        raw.mode = UInt32(SWOOP_CMD_MODE_GUIDE)
+        raw.flags = UInt32(SWOOP_CMD_FLAG_HAS_BOUNDS)
+        raw.bounds = SwoopCommandRect(x: 1, y: 2, width: 3, height: 4)
+        raw.deadline_ns = UInt64.max
+        raw.capability = UInt32.max
+        let decision = try CommandEngine.decision(raw)
+        #expect(decision.effect == .highlight)
+        #expect(decision.bounds == CGRect(x: 1, y: 2, width: 3, height: 4))
+        #expect(decision.deadline == nil)
+        #expect(decision.capability == nil)
+        #expect(decision.flags.isEmpty)
+
+        raw.effect = 99
+        #expect(throws: CommandEngineError.unknownValue(field: "effect", value: 99)) { try CommandEngine.decision(raw) }
+        raw.effect = UInt32(SWOOP_CMD_EFFECT_NONE)
+        raw.flags = 1 << 20
+        #expect(throws: CommandEngineError.self) { try CommandEngine.decision(raw) }
+    }
+
+    @Test("Requests outside a session are refused by the core")
+    func invalidState() throws {
+        let engine = try CommandEngine()
+        #expect(throws: CommandEngineError.invalidState) { try engine.submitRequest("focus search", source: .typed, now: 1) }
+        let stopped = try engine.stop(now: 2)
+        #expect(stopped.effect == .ended)
+        #expect(try engine.current().state == .inactive)
+    }
+
+    @Test("The literal is copied out byte for byte only while current")
+    func literalCopy() throws {
+        let engine = try CommandEngine()
+        var capabilities = CapabilitySnapshot()
+        for capability in Capability.allCases { capabilities[capability] = .available }
+        _ = try engine.setCapabilities(capabilities, now: 1)
+        _ = try engine.start(sessionID: 1, targetID: 1, now: 2)
+        _ = try engine.setMode(.act, now: 3)
+        let query = try engine.submitRequest("type  héllo wörld ", source: .typed, now: 4)
+        #expect(query.effect == .queryElements)
+        let field = AccessibilityElement(id: 7, parentID: 0, role: .textField, actions: [.focus, .insertText], isEnabled: true,
+                                         isVisible: true, isSecure: false, bounds: CGRect(x: 0, y: 0, width: 10, height: 10), label: "Name")
+        let snapshot = AccessibilitySnapshot(scopeID: 1, generation: query.generation, observationSequence: 1, geometryRevision: 0,
+                                             focus: .element(7), incompleteness: [], elements: [field])
+        let facts = try engine.submitElements(snapshot, requestID: query.requestID, generation: query.generation, now: 5)
+        #expect(facts.effect == .readFacts)
+        #expect(try engine.text(for: facts.requestID) == "héllo wörld")
+        #expect(try engine.text(for: 9_999) == nil)
+    }
+}
+
+@Suite("Remote payload mapping")
+struct CommandRemotePayloadTests {
+    private func element(_ id: UInt64, _ role: AccessibilityRole, _ label: String?, _ actions: AccessibilityActions, secure: Bool = false) -> AccessibilityElement {
+        AccessibilityElement(id: id, parentID: 0, role: role, actions: actions, isEnabled: true, isVisible: true, isSecure: secure,
+                             bounds: CGRect(x: 0, y: 0, width: 10, height: 10), label: label)
+    }
+
+    @Test("Candidates become e1…eN in order, with offered operations; references map back to 1-based refs")
+    func elements() {
+        let elements: [UInt64: AccessibilityElement] = [
+            10: element(10, .searchField, "Search", [.focus, .insertText]),
+            11: element(11, .menuButton, "Filters", [.focus, .openMenu]),
+            12: element(12, .scrollArea, nil, [.scroll]),
+        ]
+        let payload = CommandRemotePayload(request: "do it", candidates: [11, 10, 12], elements: elements, image: nil)
+        #expect(payload.draft.elements.map(\.id) == ["e1", "e2", "e3"])
+        #expect(payload.draft.elements[0].role == "menuButton")
+        #expect(payload.draft.elements[0].actions == [.highlight, .focus, .openMenu])
+        #expect(payload.draft.elements[1].actions == [.highlight, .focus, .insertUserText])
+        #expect(payload.draft.elements[2].actions == [.highlight, .scroll])
+
+        let proposal = ProviderProposal(requestID: ProviderRequestID(), generation: ProviderGeneration(1),
+                                        action: .openMenu(elementID: "e1"), explanation: "")
+        let mapped = payload.proposal(for: proposal, requestID: 5, generation: 6)
+        #expect(mapped.kind == .openMenu)
+        #expect(mapped.elementReference == 1)
+        #expect(mapped.requestID == 5 && mapped.generation == 6)
+    }
+
+    @Test("User text is each quoted segment, as a UTF-8 byte range of the request")
+    func quotedText() {
+        let request = #"type “café crème” then "42" and "" and "unterminated"#
+        let payload = CommandRemotePayload(request: request, candidates: [], elements: [:], image: nil)
+        #expect(payload.draft.userTexts.map(\.text) == ["café crème", "42"])
+        let bytes = Array(request.utf8)
+        for reference in payload.draft.userTexts {
+            let range = payload.textRanges[reference.id]!
+            #expect(String(decoding: bytes[Int(range.lowerBound)..<Int(range.upperBound)], as: UTF8.self) == reference.text)
+        }
+        let proposal = ProviderProposal(requestID: ProviderRequestID(), generation: ProviderGeneration(1),
+                                        action: .insertUserText(elementID: "e9", textReference: "t2"), explanation: "")
+        let mapped = payload.proposal(for: proposal, requestID: 1, generation: 1)
+        #expect(mapped.text == payload.textRanges["t2"])
+        #expect(mapped.elementReference == UInt32.max, "an unknown element stays unknown for the core to reject")
+    }
+
+    @Test("Unquoted spans map back to the request's own byte range only with the opt-in")
+    func unquotedText() {
+        let request = #"put hello in the "search" box"#
+        let elements: [UInt64: AccessibilityElement] = [10: element(10, .searchField, "Search", [.focus, .insertText])]
+        let off = CommandRemotePayload(request: request, candidates: [10], elements: elements, image: nil)
+        let on = CommandRemotePayload(request: request, candidates: [10], elements: elements, image: nil, allowsUnquotedText: true)
+        #expect(!off.allowsUnquotedText && !off.draft.allowsInstructionText)
+        #expect(on.allowsUnquotedText && on.draft.allowsInstructionText)
+        // Quoted references are identical either way.
+        #expect(on.draft.userTexts == off.draft.userTexts && on.textRanges == off.textRanges)
+        #expect(on.draft.userTexts.map(\.text) == ["search"])
+
+        func mapped(_ payload: CommandRemotePayload, _ range: Range<Int>) -> CommandEngine.Proposal {
+            payload.proposal(for: ProviderProposal(requestID: ProviderRequestID(), generation: ProviderGeneration(1),
+                                                   action: .insertInstructionText(elementID: "e1", utf8Range: range),
+                                                   explanation: ""), requestID: 1, generation: 1)
+        }
+        let accepted = mapped(on, 4..<9)
+        #expect(accepted.kind == .insertUserText && accepted.elementReference == 1)
+        #expect(accepted.text == 4..<9)
+        #expect(String(decoding: Array(request.utf8)[4..<9], as: UTF8.self) == "hello")
+
+        // Without the opt-in, or for a range this request cannot supply, the core gets a range it rejects.
+        #expect(mapped(off, 4..<9).text == CommandRemotePayload.invalidTextRange)
+        for bad in [4..<4, 0..<(request.utf8.count + 1), 3..<4, 100..<200] {
+            #expect(mapped(on, bad).text == CommandRemotePayload.invalidTextRange, "\(bad)")
+        }
+        let accented = CommandRemotePayload(request: "type café now", candidates: [10], elements: elements, image: nil,
+                                            allowsUnquotedText: true)
+        #expect(mapped(accented, 5..<9).text == CommandRemotePayload.invalidTextRange, "splits é")
+        #expect(mapped(accented, 5..<10).text == 5..<10)
+        let bidi = CommandRemotePayload(request: "type a\u{202E}b now", candidates: [10], elements: elements, image: nil,
+                                        allowsUnquotedText: true)
+        #expect(mapped(bidi, 5..<10).text == CommandRemotePayload.invalidTextRange, "text Swoop won't type")
+    }
+
+    @Test("Explanations are display-only, stripped of control characters and capped at 500 bytes")
+    func explanation() {
+        #expect(CommandRemotePayload.explanation("ok\u{202E}\n") == "ok")
+        let long = String(repeating: "é", count: 400)
+        let capped = CommandRemotePayload.explanation(long)
+        #expect(capped.utf8.count == 500)
+        #expect(capped.allSatisfy { $0 == "é" })
+    }
+
+    @Test("Provider failures map to the core's codes")
+    func failures() {
+        #expect(CommandRemotePayload.failureCode(.timedOut) == .timeout)
+        #expect(CommandRemotePayload.failureCode(.network(offline: true)) == .offline)
+        #expect(CommandRemotePayload.failureCode(.notSignedIn) == .missingCredentials)
+        #expect(CommandRemotePayload.failureCode(.invalidResponse(.unknownElement)) == .invalidResponse)
+        #expect(CommandRemotePayload.failureCode(.superseded) == .cancelled)
+    }
+}

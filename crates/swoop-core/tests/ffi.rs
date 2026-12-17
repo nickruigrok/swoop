@@ -1,8 +1,9 @@
 //! C ABI boundary: lifecycle, validation and one scenario end to end.
 //!
-//! Every unsafe call here passes valid handles and buffers (or deliberately
-//! null pointers to test rejection), so blocks are not annotated individually.
-#![allow(clippy::undocumented_unsafe_blocks)]
+#![cfg(test)]
+// Calls the C ABI. Every unsafe block states its invariant in a
+// `// SAFETY:` comment.
+#![allow(unsafe_code)]
 
 use std::ptr;
 
@@ -12,9 +13,9 @@ const MS: u64 = 1_000_000;
 
 fn engine() -> *mut SwoopEngine {
     let mut handle = ptr::null_mut();
-    // SAFETY: valid out pointer, null config selects defaults.
     assert_eq!(
-        unsafe { swoop_engine_create(ptr::null(), &mut handle) },
+        // SAFETY: valid out pointer, null config selects defaults.
+        unsafe { swoop_engine_create(ptr::null(), &raw mut handle) },
         SWOOP_OK
     );
     assert!(!handle.is_null());
@@ -81,33 +82,33 @@ fn version_and_config_validation() {
     let mut handle = ptr::null_mut();
     let mut config = SwoopEngineConfig {
         abi_version: 3,
-        struct_size: std::mem::size_of::<SwoopEngineConfig>() as u32,
+        struct_size: u32::try_from(size_of::<SwoopEngineConfig>()).unwrap(),
         ..Default::default()
     };
-    // SAFETY: valid pointers.
     assert_eq!(
-        unsafe { swoop_engine_create(&config, &mut handle) },
+        // SAFETY: valid pointers.
+        unsafe { swoop_engine_create(&raw const config, &raw mut handle) },
         SWOOP_ERR_ABI_MISMATCH
     );
     assert!(handle.is_null());
     config.abi_version = 4;
     config.struct_size = 8;
-    // SAFETY: valid pointers.
     assert_eq!(
-        unsafe { swoop_engine_create(&config, &mut handle) },
+        // SAFETY: valid pointers.
+        unsafe { swoop_engine_create(&raw const config, &raw mut handle) },
         SWOOP_ERR_ABI_MISMATCH
     );
-    config.struct_size = std::mem::size_of::<SwoopEngineConfig>() as u32;
+    config.struct_size = u32::try_from(size_of::<SwoopEngineConfig>()).unwrap();
     config.release_grace_ns = 10 * MS;
-    // SAFETY: valid pointers.
     assert_eq!(
-        unsafe { swoop_engine_create(&config, &mut handle) },
+        // SAFETY: valid pointers.
+        unsafe { swoop_engine_create(&raw const config, &raw mut handle) },
         SWOOP_OK
     );
     // SAFETY: handle from create.
     unsafe { swoop_engine_destroy(handle) };
-    // SAFETY: null out pointer is rejected before any write.
     assert_eq!(
+        // SAFETY: null out pointer is rejected before any write.
         unsafe { swoop_engine_create(ptr::null(), ptr::null_mut()) },
         SWOOP_ERR_NULL_POINTER
     );
@@ -119,12 +120,11 @@ fn null_and_invalid_inputs_are_rejected() {
     let mut update = SwoopCaptureUpdate::default();
     let mut observation = SwoopObservation::default();
     let mut regions = [SwoopPixelRect::default(); 16];
-    let mut decision = SwoopFrameDecision::default();
     let mut result = 0u32;
     // SAFETY: every pointer is either valid or deliberately null.
     unsafe {
         assert_eq!(
-            swoop_engine_poll(ptr::null_mut(), 0, &mut update),
+            swoop_engine_poll(ptr::null_mut(), 0, &raw mut update),
             SWOOP_ERR_NULL_POINTER
         );
         assert_eq!(
@@ -132,76 +132,161 @@ fn null_and_invalid_inputs_are_rejected() {
             SWOOP_ERR_NULL_POINTER
         );
         assert_eq!(
-            swoop_engine_begin_scope(handle, ptr::null(), 0, &mut update),
+            swoop_engine_begin_scope(handle, ptr::null(), 0, &raw mut update),
             SWOOP_ERR_NULL_POINTER
         );
         let mut bad = scope(1);
         bad.transform.content.width = 5000;
         assert_eq!(
-            swoop_engine_begin_scope(handle, &bad, 0, &mut update),
+            swoop_engine_begin_scope(handle, &raw const bad, 0, &raw mut update),
             SWOOP_ERR_INVALID_ARGUMENT
         );
         assert_eq!(
-            swoop_engine_end_scope(handle, 99, 0, &mut update),
+            swoop_engine_end_scope(handle, 99, 0, &raw mut update),
             SWOOP_ERR_INVALID_ARGUMENT
         );
         assert_eq!(
-            swoop_engine_acquire_capture(handle, 7, 0, &mut update),
+            swoop_engine_acquire_capture(handle, 7, 0, &raw mut update),
             SWOOP_ERR_INVALID_ARGUMENT
         );
         assert_eq!(
-            swoop_engine_acquire_capture(handle, 0, 0, &mut update),
+            swoop_engine_acquire_capture(handle, 0, 0, &raw mut update),
             SWOOP_ERR_INVALID_STATE
         );
         assert_eq!(
-            swoop_engine_take_observation(handle, 0, 0, &mut observation, regions.as_mut_ptr(), 4),
+            swoop_engine_take_observation(
+                handle,
+                0,
+                0,
+                &raw mut observation,
+                regions.as_mut_ptr(),
+                4
+            ),
             SWOOP_ERR_CAPACITY
         );
         assert_eq!(
-            swoop_engine_acknowledge(handle, 0, 1, 9, &mut result),
+            swoop_engine_acknowledge(handle, 0, 1, 9, &raw mut result),
             SWOOP_ERR_INVALID_ARGUMENT
         );
+        swoop_engine_destroy(handle);
+    }
+}
 
+#[test]
+fn invalid_capabilities_frames_and_sizes_are_rejected() {
+    let handle = engine();
+    let mut update = SwoopCaptureUpdate::default();
+    let regions = [SwoopPixelRect::default(); 16];
+    let mut decision = SwoopFrameDecision::default();
+    // SAFETY: every pointer is either valid or deliberately null.
+    unsafe {
         let mut caps = capabilities(0);
         caps.status[5] = 200;
         assert_eq!(
-            swoop_engine_set_capabilities(handle, &caps, 0, &mut update),
+            swoop_engine_set_capabilities(handle, &raw const caps, 0, &raw mut update),
             SWOOP_ERR_INVALID_ARGUMENT
         );
 
         let mut f = frame(1, 0, 1);
         assert_eq!(
-            swoop_engine_submit_frame(handle, &f, ptr::null(), 1, &mut decision),
+            swoop_engine_submit_frame(handle, &raw const f, ptr::null(), 1, &raw mut decision),
             SWOOP_ERR_NULL_POINTER
         );
         assert_eq!(
-            swoop_engine_submit_frame(handle, &f, regions.as_ptr(), 5000, &mut decision),
+            swoop_engine_submit_frame(
+                handle,
+                &raw const f,
+                regions.as_ptr(),
+                5000,
+                &raw mut decision
+            ),
             SWOOP_ERR_INVALID_ARGUMENT
         );
         f.status = 0;
         assert_eq!(
-            swoop_engine_submit_frame(handle, &f, ptr::null(), 0, &mut decision),
+            swoop_engine_submit_frame(handle, &raw const f, ptr::null(), 0, &raw mut decision),
             SWOOP_ERR_INVALID_ARGUMENT
         );
         f.status = 1;
         f.damage_kind = 77;
         assert_eq!(
-            swoop_engine_submit_frame(handle, &f, ptr::null(), 0, &mut decision),
+            swoop_engine_submit_frame(handle, &raw const f, ptr::null(), 0, &raw mut decision),
             SWOOP_ERR_INVALID_ARGUMENT
         );
 
         let mut width = 0;
         let mut height = 0;
         assert_eq!(
-            swoop_recommended_capture_size(f64::NAN, 1.0, 2.0, 1600, &mut width, &mut height),
+            swoop_recommended_capture_size(
+                f64::NAN,
+                1.0,
+                2.0,
+                1600,
+                &raw mut width,
+                &raw mut height
+            ),
             SWOOP_ERR_INVALID_ARGUMENT
         );
         assert_eq!(
-            swoop_recommended_capture_size(1440.0, 900.0, 2.0, 1600, &mut width, &mut height),
+            swoop_recommended_capture_size(
+                1440.0,
+                900.0,
+                2.0,
+                1600,
+                &raw mut width,
+                &raw mut height
+            ),
             SWOOP_OK
         );
         assert_eq!((width, height), (1600, 1000));
         swoop_engine_destroy(handle);
+    }
+}
+
+/// Starts scope 1, acquires capture for the model and acknowledges its
+/// baseline full observation.
+fn start_with_acknowledged_baseline(handle: *mut SwoopEngine) {
+    let mut update = SwoopCaptureUpdate::default();
+    let mut decision = SwoopFrameDecision::default();
+    let mut observation = SwoopObservation::default();
+    let mut regions = [SwoopPixelRect::default(); 16];
+    let mut result = 0u32;
+    // SAFETY: a live handle from `engine` and valid pointers throughout.
+    unsafe {
+        assert_eq!(
+            swoop_engine_set_capabilities(handle, &capabilities(0), 0, &raw mut update),
+            SWOOP_OK
+        );
+        assert_eq!(
+            swoop_engine_begin_scope(handle, &scope(1), 0, &raw mut update),
+            SWOOP_OK
+        );
+        assert_eq!(
+            swoop_engine_acquire_capture(handle, 0, 0, &raw mut update),
+            SWOOP_OK
+        );
+        assert_eq!(update.command, 1, "start");
+        assert_eq!(
+            swoop_engine_submit_frame(handle, &frame(1, 0, 3), ptr::null(), 0, &raw mut decision),
+            SWOOP_OK
+        );
+        assert_eq!(
+            swoop_engine_take_observation(
+                handle,
+                0,
+                MS,
+                &raw mut observation,
+                regions.as_mut_ptr(),
+                16
+            ),
+            SWOOP_OK
+        );
+        assert_eq!((observation.kind, observation.full_reason), (3, 1));
+        assert_eq!(
+            swoop_engine_acknowledge(handle, 0, observation.ticket, 1, &raw mut result),
+            SWOOP_OK
+        );
+        assert_eq!(result, 1);
     }
 }
 
@@ -225,51 +310,29 @@ fn slow_consumer_scenario_through_the_abi() {
         width: 300,
         height: 400,
     };
+    start_with_acknowledged_baseline(handle);
     // SAFETY: valid handle and pointers throughout.
     unsafe {
-        assert_eq!(
-            swoop_engine_set_capabilities(handle, &capabilities(0), 0, &mut update),
-            SWOOP_OK
+        swoop_engine_submit_frame(
+            handle,
+            &frame(2, 10 * MS, 1),
+            &raw const search,
+            1,
+            &raw mut decision,
         );
-        assert_eq!(
-            swoop_engine_begin_scope(handle, &scope(1), 0, &mut update),
-            SWOOP_OK
-        );
-        assert_eq!(
-            swoop_engine_acquire_capture(handle, 0, 0, &mut update),
-            SWOOP_OK
-        );
-        assert_eq!(update.command, 1, "start");
-        assert_eq!(
-            swoop_engine_submit_frame(handle, &frame(1, 0, 3), ptr::null(), 0, &mut decision),
-            SWOOP_OK
-        );
-        assert_eq!(
-            swoop_engine_take_observation(
-                handle,
-                0,
-                MS,
-                &mut observation,
-                regions.as_mut_ptr(),
-                16
-            ),
-            SWOOP_OK
-        );
-        assert_eq!((observation.kind, observation.full_reason), (3, 1));
-        assert_eq!(
-            swoop_engine_acknowledge(handle, 0, observation.ticket, 1, &mut result),
-            SWOOP_OK
-        );
-        assert_eq!(result, 1);
-
-        swoop_engine_submit_frame(handle, &frame(2, 10 * MS, 1), &search, 1, &mut decision);
         assert_eq!(decision.disposition, 1);
-        swoop_engine_submit_frame(handle, &frame(3, 20 * MS, 1), &menu, 1, &mut decision);
+        swoop_engine_submit_frame(
+            handle,
+            &frame(3, 20 * MS, 1),
+            &raw const menu,
+            1,
+            &raw mut decision,
+        );
         swoop_engine_take_observation(
             handle,
             0,
             30 * MS,
-            &mut observation,
+            &raw mut observation,
             regions.as_mut_ptr(),
             16,
         );
@@ -280,14 +343,14 @@ fn slow_consumer_scenario_through_the_abi() {
         assert!(delivered.contains(&search) && delivered.contains(&menu));
 
         // Duplicate acknowledgement is ignored.
-        swoop_engine_acknowledge(handle, 0, observation.ticket, 1, &mut result);
+        swoop_engine_acknowledge(handle, 0, observation.ticket, 1, &raw mut result);
         assert_eq!(result, 1);
-        swoop_engine_acknowledge(handle, 0, observation.ticket, 1, &mut result);
+        swoop_engine_acknowledge(handle, 0, observation.ticket, 1, &raw mut result);
         assert_eq!(result, 3);
 
         let mut mapped = SwoopPointRect::default();
         assert_eq!(
-            swoop_engine_map_pixel_rect(handle, 1, &search, &mut mapped),
+            swoop_engine_map_pixel_rect(handle, 1, &raw const search, &raw mut mapped),
             SWOOP_OK
         );
         assert_eq!(
@@ -300,29 +363,32 @@ fn slow_consumer_scenario_through_the_abi() {
             }
         );
         assert_eq!(
-            swoop_engine_map_pixel_rect(handle, 2, &search, &mut mapped),
+            swoop_engine_map_pixel_rect(handle, 2, &raw const search, &raw mut mapped),
             SWOOP_ERR_STALE
         );
 
         let mut stats = SwoopObservationStats::default();
-        assert_eq!(swoop_engine_stats(handle, &mut stats), SWOOP_OK);
+        assert_eq!(swoop_engine_stats(handle, &raw mut stats), SWOOP_OK);
         assert_eq!(stats.observations_delivered, 2);
         assert_eq!(stats.acknowledgements_ignored, 1);
 
         assert_eq!(
-            swoop_engine_release_capture(handle, 0, 40 * MS, &mut update),
+            swoop_engine_release_capture(handle, 0, 40 * MS, &raw mut update),
             SWOOP_OK
         );
         assert_eq!(update.next_deadline_ns, 540 * MS);
-        assert_eq!(swoop_engine_poll(handle, 540 * MS, &mut update), SWOOP_OK);
+        assert_eq!(
+            swoop_engine_poll(handle, 540 * MS, &raw mut update),
+            SWOOP_OK
+        );
         assert_eq!(update.command, 2, "stop after grace");
         assert_eq!(
-            swoop_engine_poll(handle, 539 * MS, &mut update),
+            swoop_engine_poll(handle, 539 * MS, &raw mut update),
             SWOOP_ERR_INVALID_ARGUMENT,
             "time went backwards"
         );
         assert_eq!(
-            swoop_engine_end_scope(handle, 1, 600 * MS, &mut update),
+            swoop_engine_end_scope(handle, 1, 600 * MS, &raw mut update),
             SWOOP_OK
         );
         swoop_engine_destroy(handle);

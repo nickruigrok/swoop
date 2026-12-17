@@ -1,12 +1,12 @@
 #!/bin/bash
-# M0 baseline measurement: release bundle sizes and idle memory of the empty
+# Shell baseline measurement: release bundle sizes and idle memory of the empty
 # Swift menu-bar shell (SwoopShellBaseline) versus Swoop with the linked Rust
 # core. Launching never prompts for permissions, captures or uses the network.
 #
 # Environment:
-#   BENCH_IDLE_SECONDS  idle time before sampling memory (default 60, as in the plan)
+#   BENCH_IDLE_SECONDS  idle time before sampling memory (default 60)
 #   BENCH_RUNS          launches per app (default 3)
-#   BENCH_OUTPUT        result file (default build/benchmarks/<date>-m0-shell.md)
+#   BENCH_OUTPUT        result file (default build/benchmarks/<date>-shell.md)
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -14,7 +14,7 @@ cd "$repo_root"
 derived=${DERIVED_DATA:-build/DerivedData}
 idle=${BENCH_IDLE_SECONDS:-60}
 runs=${BENCH_RUNS:-3}
-output=${BENCH_OUTPUT:-build/benchmarks/$(date +%Y-%m-%d)-m0-shell.md}
+output=${BENCH_OUTPUT:-build/benchmarks/$(date +%Y-%m-%d)-shell.md}
 
 for scheme in Swoop SwoopShellBaseline; do
     xcodebuild -project apps/macos/Swoop.xcodeproj -derivedDataPath "$derived" -destination "platform=macOS,arch=arm64" \
@@ -62,7 +62,7 @@ if ! git diff --quiet HEAD -- 2>/dev/null || [ -n "$(git status --porcelain 2>/d
 fi
 mkdir -p "$(dirname "$output")"
 cat >"$output" <<REPORT
-# M0 shell measurement
+# Shell measurement
 
 | Field | Value |
 |---|---|

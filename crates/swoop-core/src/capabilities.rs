@@ -17,6 +17,7 @@ pub enum CapabilityStatus {
 }
 
 impl CapabilityStatus {
+    #[must_use]
     pub fn from_raw(raw: u8) -> Option<Self> {
         Some(match raw {
             0 => Self::Available,
@@ -28,6 +29,7 @@ impl CapabilityStatus {
         })
     }
 
+    #[must_use]
     pub fn is_available(self) -> bool {
         self == Self::Available
     }
@@ -63,12 +65,14 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
+    #[must_use]
     pub fn all(status: CapabilityStatus) -> Self {
         Self {
             statuses: [status; CAPABILITY_COUNT],
         }
     }
 
+    #[must_use]
     pub fn get(&self, capability: Capability) -> CapabilityStatus {
         self.statuses[capability as usize]
     }
@@ -77,6 +81,7 @@ impl Capabilities {
         self.statuses[capability as usize] = status;
     }
 
+    #[must_use]
     pub fn with(mut self, capability: Capability, status: CapabilityStatus) -> Self {
         self.set(capability, status);
         self
@@ -84,6 +89,7 @@ impl Capabilities {
 
     /// Parses ABI slots. Unknown status values or a non-`Unsupported` value in
     /// an unassigned slot are rejected.
+    #[must_use]
     pub fn from_slots(slots: &[u8; CAPABILITY_SLOTS]) -> Option<Self> {
         let mut caps = Self::default();
         for (index, raw) in slots.iter().enumerate() {
@@ -98,6 +104,7 @@ impl Capabilities {
     }
 
     /// Scoped visual capture can run.
+    #[must_use]
     pub fn can_capture(&self) -> bool {
         self.get(Capability::TargetSelection).is_available()
             && self.get(Capability::VisualCapture).is_available()
