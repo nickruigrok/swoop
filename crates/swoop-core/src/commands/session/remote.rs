@@ -147,6 +147,7 @@ impl CommandSession {
             return Ok(d);
         }
         let current = self.generation;
+        let model_refusal = self.model_refusal();
         let Some(active) = self.active.as_mut() else {
             return Ok(self.stale());
         };
@@ -162,6 +163,11 @@ impl CommandSession {
         }
         // Each request is answered at most once.
         task.pending = Pending::None;
+        // Defense in depth: revocation and provider loss already end the
+        // request, so an answer is never planned without current authority.
+        if let Some((reason, capability)) = model_refusal {
+            return Ok(self.cancel_model_work(now, reason, capability));
+        }
         // Defense in depth: `update_geometry` already ends remote work on a
         // change, so a proposal can never be planned against old bounds.
         if task

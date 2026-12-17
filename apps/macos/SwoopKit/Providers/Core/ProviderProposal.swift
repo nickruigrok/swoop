@@ -38,6 +38,9 @@ public struct ProviderProposal: Hashable, Sendable {
         case focus(elementID: String)
         case scroll(elementID: String?, direction: ProposalScrollDirection)
         case openMenu(elementID: String)
+        /// Press one labeled button the request offered `press` for. Always
+        /// asks the person first; its effect is never verified.
+        case press(elementID: String)
         /// Names a ``UserTextReference`` the user supplied; never literal text.
         case insertUserText(elementID: String, textReference: String)
         /// Names an exact span of the user's own instruction, as the UTF-8
@@ -45,6 +48,9 @@ public struct ProviderProposal: Hashable, Sendable {
         /// Only produced when the draft opted in with
         /// ``ProviderRequestDraft/allowsInstructionText``; never literal text.
         case insertInstructionText(elementID: String, utf8Range: Range<Int>)
+        /// Submits the focused field the element names, once, after the
+        /// person approves the exact contents. Never key input.
+        case confirmField(elementID: String)
         case clarify(question: String)
         case done
         case unsupported

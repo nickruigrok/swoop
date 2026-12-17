@@ -63,7 +63,9 @@ pub mod fact_flag {
     pub const AT_SCROLL_END: u32 = 256;
     pub const MENU_STATE_READABLE: u32 = 512;
     pub const MENU_OPEN: u32 = 1024;
-    pub(super) const ALL: u32 = 2047;
+    /// The approved label differs from the planned snapshot's (since ABI 9).
+    pub const LABEL_CHANGED: u32 = 2048;
+    pub(super) const ALL: u32 = 4095;
 }
 
 pub const SWOOP_CMD_SNAPSHOT_COMPLETE: u32 = 1;
@@ -451,6 +453,7 @@ fn convert_facts(raw: &SwoopCommandFacts, value: &[u8]) -> Result<Facts, SwoopCo
             at_end: has(fact_flag::AT_SCROLL_END),
         }),
         menu_open: has(fact_flag::MENU_STATE_READABLE).then_some(has(fact_flag::MENU_OPEN)),
+        label_changed: has(fact_flag::LABEL_CHANGED),
     })
 }
 

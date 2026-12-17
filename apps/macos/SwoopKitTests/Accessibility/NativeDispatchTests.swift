@@ -1230,3 +1230,240 @@ extension NativeDispatchTests {
         #expect(await inactiveRead(scene, service, request.elementID) == .unreadable, "late evidence after takeover stays strict")
     }
 }
+
+// MARK: - Press
+
+extension NativeDispatchTests {
+    @Test("Press: one AXPress on the approved, labeled button; never replayed")
+    func press() async throws {
+        let scene = AXFixtureScene()
+        let (service, request) = try await prepare(scene, label: "Save", primitive: .press)
+        #expect(request.authorized.label == "Save")
+        scene.armActing()
+        #expect(await service.perform(request).outcome == .submitted(error: nil))
+        #expect(scene.backend.mutations.map(\.0) == [.press])
+        // The focused Save button is enumerated first: exactly that node is pressed.
+        #expect(scene.backend.mutations.map(\.1) == [scene.saveB])
+        #expect(refusal(await service.perform(request)) == .duplicateAction)
+        #expect(scene.backend.mutations.count == 1)
+    }
+
+    @Test("Press refuses a relabeled button, a control that is no longer a plain button and a lost press operation")
+    func pressRefusals() async throws {
+        let relabeled = AXFixtureScene()
+        var (service, request) = try await prepare(relabeled, label: "Save", primitive: .press)
+        for node in [relabeled.saveA, relabeled.saveB] { relabeled.backend.set("AXTitle", .string("Delete"), on: node) }
+        relabeled.armActing()
+        #expect(refusal(await service.perform(request)) == .targetChanged)
+        #expect(relabeled.backend.mutations.isEmpty)
+
+        let popUp = AXFixtureScene()
+        (service, request) = try await prepare(popUp, label: "Save", primitive: .press)
+        for node in [popUp.saveA, popUp.saveB] { popUp.backend.set("AXRole", .string("AXPopUpButton"), on: node) }
+        popUp.armActing()
+        #expect(refusal(await service.perform(request)) == .targetChanged)
+        #expect(popUp.backend.mutations.isEmpty)
+
+        let menu = AXFixtureScene()
+        (service, request) = try await prepare(menu, label: "Filters", primitive: .openMenu)
+        var press = request
+        press.primitive = .press
+        menu.armActing()
+        #expect(refusal(await service.perform(press)) == .targetChanged, "a menu button exposes no press")
+        #expect(menu.backend.mutations.isEmpty)
+    }
+
+    @Test("Press preconditions: a plain button carrying exactly the authorized, non-blank label")
+    func pressPreconditionRules() {
+        let base = AccessibilityFacts(elementID: 5, observationSequence: 1, geometryRevision: 1, focus: .element(9), role: .button,
+                                      actions: [.focus, .press], isEnabled: true, isVisible: true, isSecure: false, isBlocked: false,
+                                      isApplicationFocused: true, bounds: CGRect(x: 0, y: 0, width: 10, height: 10),
+                                      value: nil, selection: nil, scroll: nil, menuOpen: nil, label: "Send")
+        var fresh = base
+        fresh.observationSequence = 2
+        let check = { (authorized: AccessibilityFacts, fresh: AccessibilityFacts) in
+            DispatchPreconditions.check(.press, elementID: 5, authorized: authorized, fresh: fresh, boundsTolerance: 1)
+        }
+        #expect(check(base, fresh) == nil)
+        var renamed = fresh
+        renamed.label = "Delete"
+        #expect(check(base, renamed) == .targetChanged)
+        var unlabeled = fresh
+        unlabeled.label = nil
+        var unlabeledBase = base
+        unlabeledBase.label = nil
+        #expect(check(unlabeledBase, unlabeled) == .targetChanged, "an unlabeled control is never pressed")
+        var blank = fresh
+        blank.label = "  "
+        var blankBase = base
+        blankBase.label = "  "
+        #expect(check(blankBase, blank) == .targetChanged)
+        var noPress = fresh
+        noPress.actions = [.focus]
+        #expect(check(base, noPress) == .targetChanged)
+        var menuButton = fresh
+        menuButton.role = .menuButton
+        var menuBase = base
+        menuBase.role = .menuButton
+        #expect(check(menuBase, menuButton) == .unsupportedAction)
+        var blocked = fresh
+        blocked.isBlocked = true
+        #expect(check(base, blocked) == .blockedByDialog)
+        #expect(check(base, base) == .staleAuthorization)
+    }
+}
+
+// MARK: - Submitting a field
+
+@Suite("Native dispatch: submitting a field")
+struct ConfirmFieldDispatchTests {
+    /// The fixture's search field holding `value`, listing `AXConfirm` when `listed`.
+    private func scene(value: String = "invoice", listed: Bool = true, focused: Bool = true) -> AXFixtureScene {
+        let scene = AXFixtureScene()
+        scene.backend.update(scene.search) {
+            if listed { $0.actions = ["AXConfirm"] }
+            $0.attributes["AXValue"] = .string(value)
+            $0.attributes["AXNumberOfCharacters"] = .number(Double(value.utf16.count))
+        }
+        if focused { scene.backend.focus(scene.search, application: scene.app) }
+        return scene
+    }
+
+    private func prepare(_ scene: AXFixtureScene) async throws -> (AccessibilityService<FakeAXBackend>, NativeDispatchRequest) {
+        let service = try await scene.scopedService()
+        let snapshot = try await service.snapshot(generation: 1, geometry: scene.geometry).get()
+        let element = try #require(snapshot.elements.first { $0.label == "Search" })
+        let facts = try await service.facts(for: element.id, content: .needed(for: .confirmField), geometry: scene.geometry).get()
+        let request = NativeDispatchRequest(generation: 1, actionID: 300, elementID: element.id, primitive: .confirmField,
+                                            geometry: scene.geometry, authorized: facts)
+        return (service, request)
+    }
+
+    private func refusal(_ report: NativeDispatchReport) -> DispatchRefusal? {
+        if case .notPerformed(let refusal) = report.outcome { return refusal }
+        return nil
+    }
+
+    @Test("Only a non-secure single-line field that lists AXConfirm reports the operation")
+    func reportedOnlyWhenListed() async throws {
+        let scene = scene()
+        let f = AXFixtureScene.windowFrame
+        let area = scene.backend.add("AXTextArea", in: scene.window, frame: CGRect(x: f.minX + 430, y: f.minY + 50, width: 150, height: 30),
+                                     description: "Notes", settable: ["AXFocused", "AXSelectedText"], actions: ["AXConfirm"])
+        let plain = scene.backend.add("AXTextField", in: scene.window, frame: CGRect(x: f.minX + 220, y: f.minY + 50, width: 200, height: 24),
+                                      placeholder: "Name", settable: ["AXFocused", "AXSelectedText"], actions: ["AXPress"])
+        scene.backend.update(scene.password) { $0.actions = ["AXConfirm"] }
+        scene.backend.update(scene.saveA) { $0.actions = ["AXPress", "AXConfirm"] }
+        _ = (area, plain)
+        let service = try await scene.scopedService()
+        let snapshot = try await service.snapshot(generation: 1, geometry: scene.geometry).get()
+        func actions(_ label: String) -> AccessibilityActions? { snapshot.elements.first { $0.label == label }?.actions }
+        #expect(actions("Search")?.contains(.confirm) == true)
+        #expect(actions("Notes")?.contains(.confirm) == false, "a text area is never submitted")
+        #expect(actions("Name")?.contains(.confirm) == false, "never inferred from the role")
+        #expect(snapshot.elements.filter { $0.label == "Save" }.allSatisfy { !$0.actions.contains(.confirm) })
+        let password = try #require(snapshot.elements.first { $0.isSecure })
+        #expect(!password.actions.contains(.confirm), "a secure field is never submitted")
+    }
+
+    @Test("AXConfirm once on the focused field, with only its value read, never replayed")
+    func confirmsOnce() async throws {
+        let scene = scene()
+        let (service, request) = try await prepare(scene)
+        #expect(request.authorized.actions.contains(.confirm))
+        #expect(request.authorized.value == "invoice")
+        #expect(request.authorized.selection == nil, "only the value is read")
+        scene.armActing()
+        #expect(await service.perform(request).outcome == .submitted(error: nil))
+        #expect(refusal(await service.perform(request)) == .duplicateAction)
+        #expect(scene.backend.mutations.map(\.0) == [.confirm])
+        #expect(scene.backend.mutations.map(\.1) == [scene.search])
+
+        let evidence = try await service.facts(for: request.elementID, content: .value, geometry: scene.geometry).get()
+        #expect(evidence.value == "")
+    }
+
+    @Test("Refused before any effect: not listed, not focused, contents changed, secure input or a refused call")
+    func refusals() async throws {
+        var s = scene(listed: false)
+        var (service, request) = try await prepare(s)
+        s.armActing()
+        #expect(refusal(await service.perform(request)) == .targetChanged)
+
+        s = scene(focused: false)
+        (service, request) = try await prepare(s)
+        s.armActing()
+        #expect(refusal(await service.perform(request)) == .focusChanged)
+
+        s = scene()
+        (service, request) = try await prepare(s)
+        s.armActing()
+        s.backend.update(s.search) { $0.attributes["AXValue"] = .string("invoices") }
+        #expect(refusal(await service.perform(request)) == .textStateChanged, "the approved contents changed")
+
+        s = scene()
+        (service, request) = try await prepare(s)
+        s.armActing()
+        s.backend.secureInput = true
+        #expect(refusal(await service.perform(request)) == .secureInputActive)
+
+        s = scene()
+        (service, request) = try await prepare(s)
+        s.armActing()
+        s.backend.update(s.search) { $0.applyError = .actionUnsupported }
+        #expect(refusal(await service.perform(request)) == .rejected(.actionUnsupported))
+        #expect(s.backend.mutations.map(\.0) == [.confirm], "the one attempt was refused by Accessibility")
+
+        s = scene()
+        (service, request) = try await prepare(s)
+        s.armActing()
+        s.backend.update(s.search) { $0.applyError = .cannotComplete }
+        #expect(await service.perform(request).outcome == .submitted(error: .cannotComplete), "may have happened: verify, never replay")
+    }
+
+    @Test("Preconditions: role, focus and the exact approved contents")
+    func preconditionRules() {
+        let base = AccessibilityFacts(elementID: 5, observationSequence: 1, geometryRevision: 1, focus: .element(5), role: .textField,
+                                      actions: [.focus, .insertText, .confirm], isEnabled: true, isVisible: true, isSecure: false,
+                                      isBlocked: false, isApplicationFocused: true, bounds: CGRect(x: 0, y: 0, width: 10, height: 10),
+                                      value: "hi", selection: nil, scroll: nil, menuOpen: nil)
+        let check = { (authorized: AccessibilityFacts, fresh: AccessibilityFacts) in
+            DispatchPreconditions.check(.confirmField, elementID: 5, authorized: authorized, fresh: fresh, boundsTolerance: 1)
+        }
+        var fresh = base
+        fresh.observationSequence = 2
+        #expect(check(base, fresh) == nil)
+
+        var changed = fresh
+        changed.label = "Message Bob"
+        #expect(check(base, changed) == .targetChanged)
+        changed = fresh
+        var composed = base
+        composed.value = "é"
+        changed.value = "e\u{301}"
+        #expect(check(composed, changed) == .textStateChanged)
+        changed.value = "hi!"
+        #expect(check(base, changed) == .textStateChanged)
+        changed.value = nil
+        #expect(check(base, changed) == .textStateChanged, "unreadable contents are never submitted")
+
+        var elsewhere = fresh
+        elsewhere.focus = .element(6)
+        #expect(check(base, elsewhere) == .focusChanged)
+
+        var unlisted = fresh
+        unlisted.actions = [.focus, .insertText]
+        #expect(check(base, unlisted) == .targetChanged)
+
+        var secure = fresh
+        secure.isSecure = true
+        secure.value = nil
+        #expect(check(base, secure) == .secureField)
+
+        var area = base
+        area.role = .textArea
+        var areaFresh = area
+        areaFresh.observationSequence = 2
+        #expect(check(area, areaFresh) == .unsupportedAction)
+    }
+}

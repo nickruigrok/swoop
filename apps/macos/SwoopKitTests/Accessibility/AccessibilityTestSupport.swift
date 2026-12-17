@@ -228,6 +228,13 @@ final class FakeAXBackend: AccessibilityBackend, @unchecked Sendable {
                 }
             case .showMenu:
                 spec.attributes["AXExpanded"] = .bool(true)
+            case .press:
+                break
+            case .confirm:
+                // Like a chat input: the submission clears the field.
+                spec.attributes["AXValue"] = .string("")
+                spec.attributes["AXNumberOfCharacters"] = .number(0)
+                spec.attributes["AXSelectedTextRange"] = .range(location: 0, length: 0)
             }
             specs[node] = spec
             return .success(())

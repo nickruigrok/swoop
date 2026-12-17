@@ -33,6 +33,7 @@ impl CommandSession {
         let caps = self.capabilities;
         let max_primitives = self.config.max_primitives;
         let in_flight = self.in_flight.is_some();
+        let model_refusal = self.model_refusal();
         let Some(active) = self.active.as_mut() else {
             return Ok(self.stale());
         };
@@ -52,6 +53,11 @@ impl CommandSession {
         // report), but one primitive at a time is a hard rule.
         if in_flight {
             return Err(CommandError::InvalidState(IN_FLIGHT));
+        }
+        // The last check before a model-steered primitive runs: consent, the
+        // provider and credentials are re-read now, not trusted from approval.
+        if let Some((reason, capability)) = model_refusal {
+            return Ok(self.cancel_model_work(now, reason, capability));
         }
         if facts.validate().is_err() {
             return Err(self.abort(now, "invalid element facts"));
@@ -154,6 +160,12 @@ impl CommandSession {
             return Ok(self.finish(now, Effect::Explain, Reason::NativeFailed));
         }
         task.uncertain = true;
+        // Nothing observable can confirm this effect: stop now, truthfully
+        // unverified and uncertain, rather than wait for evidence that cannot
+        // exist. The task ends, so the step is neither replayed nor followed.
+        if !action.kind.has_observable_effect() {
+            return Ok(self.finish(now, Effect::Complete, Reason::Unverified));
+        }
         let deadline = now.saturating_add(verification_ns);
         let requery_at = now.saturating_add(requery_ns).min(deadline);
         task.pending = Pending::Verify {
@@ -214,7 +226,11 @@ impl CommandSession {
             &before,
             facts,
         ) {
-            Check::Verified => Ok(self.step_done(now, &action)),
+            Check::Verified => {
+                let mut decision = self.step_done(now, &action);
+                decision.flags |= flags::STEP_VERIFIED;
+                Ok(decision)
+            }
             Check::Boundary => Ok(self.finish(now, Effect::Complete, Reason::Boundary)),
             Check::Failed(Failure::UnexpectedFocus) => {
                 Ok(self.finish(now, Effect::Complete, Reason::FocusChanged))

@@ -7,6 +7,11 @@ public enum VoiceTrigger: Sendable, Equatable, Hashable {
     case holdButton
     /// The user-configured talk shortcut (see ``TalkShortcutService``).
     case shortcut
+    /// One turn of opt-in hands-free conversation (see
+    /// ``VoiceConversationController``). Released by end-of-utterance
+    /// detection instead of a physical key; never left "held" after its
+    /// outcome, and preempted by a physical press of another trigger.
+    case conversation
 }
 
 /// The permission a voice capability depends on.

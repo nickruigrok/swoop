@@ -315,9 +315,16 @@ final class SessionPrivacyAccessibility: CommandAccessibility {
     }
 
     func perform(_ request: NativeDispatchRequest) async -> NativeDispatchReport {
-        guard case .insertText = request.primitive, privacy.targetRefusal?.blocksTarget == true else {
+        let touchesText: Bool
+        switch request.primitive {
+        case .insertText, .confirmField: touchesText = true
+        case .focus, .scroll, .openMenu, .press: touchesText = false
+        }
+        guard touchesText, privacy.targetRefusal?.blocksTarget == true else {
             return await base.perform(request)
         }
+        // A submission is refused exactly like an insertion, before the
+        // service reads the field's value.
         // Defense in depth (the engine already refused, the facts were secure):
         // an empty literal is refused by the service before it reads anything,
         // and secure authorized facts are refused by its preconditions.

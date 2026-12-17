@@ -140,6 +140,7 @@ public final class CommandSession: ObservableObject {
     private var targetToken: String?
     /// Elements of the latest accepted snapshot, by scoped ID.
     private var elements: [UInt64: AccessibilityElement] = [:]
+    private var observedFocus: AccessibilityFocus = .unknown
     private var elementsRevision: UInt64 = 0
     /// Facts the engine authorized dispatch with, by action ID.
     private var authorized: [UInt64: AccessibilityFacts] = [:]
@@ -174,6 +175,18 @@ public final class CommandSession: ObservableObject {
     private var priorOutcomes: [String] = []
     /// Bound to the submitted task, including any continuation after Resume.
     private var modelFirstTask = false
+    private var taskSentImage = false
+    private var previousExchange: PreviousExchange?
+    private var taskContext: PreviousExchange?
+    @Published public private(set) var hasFollowUpContext = false
+
+    /// A new topic starts with no earlier user instruction or model response.
+    public func forgetExchange() {
+        previousExchange = nil
+        taskContext = nil
+        if hasFollowUpContext { hasFollowUpContext = false }
+    }
+
     private var requestSuperseded = false
     /// The last primitive performed: (action, direction, element).
     private var lastPerformed: (CommandAction, AccessibilityScrollDirection?, UInt64)?
@@ -636,7 +649,7 @@ public final class CommandSession: ObservableObject {
         // The core refuses resume until an outstanding dispatch is reported.
         afterOutstandingDispatch { [weak self] in
             guard let self, self.status.state == .interrupted else { return }
-            self.beginRequest()
+            self.beginRequest(resuming: true)
             self.apply { [engine, clock] () throws(CommandEngineError) in try engine.resume(now: clock.now()) }
         }
     }
@@ -720,6 +733,7 @@ public final class CommandSession: ObservableObject {
         remote.isAvailable = signedIn && verified
         if selectionChanged || !images || !remote.isAvailable { cancelImageAcquisition() }
         if selectionChanged || !remote.isAvailable {
+            forgetExchange()
             remote.consentsToText = false
             remote.consentsToImages = false
             remote.reviewsText = false
@@ -782,6 +796,14 @@ public final class CommandSession: ObservableObject {
         }
 
         let cancelled = OSAllocatedUnfairLock(initialState: false)
+        if remote.consentsToImages && !images {
+            // Narrow local authority before yielding. The coordinator update
+            // below cancels its own work, so don't queue a competing cancel.
+            cancelRemoteWork(notifyProvider: false)
+            if let failure = commitGrant(offer, images: false, reviewingText: reviewingText, cancelled: cancelled) {
+                throw failure
+            }
+        }
         let grant = enqueueRemote { [weak self] () async -> ProviderFailure? in
             guard let self else { return .cancelled }
             // Everything queued earlier has now been applied.
@@ -819,6 +841,7 @@ public final class CommandSession: ObservableObject {
     public func revokeConsent() async {
         // Withdrawn now: a capture in progress never reaches the screenshot.
         cancelImageAcquisition()
+        forgetExchange()
         remote.consentsToText = false
         remote.consentsToImages = false
         remote.reviewsText = false
@@ -864,6 +887,7 @@ public final class CommandSession: ObservableObject {
             try engine.setConsent(connectionID: ids.0, modelID: ids.1, text: true, images: images, now: clock.now())
         }
         guard let decision, decision.reason == .consentChanged else { return .consentRequired }
+        forgetExchange()
         remote.consentsToText = true
         remote.consentsToImages = decision.flags.contains(.includeImage)
         if !remote.consentsToImages { cancelImageAcquisition() }
@@ -876,6 +900,7 @@ public final class CommandSession: ObservableObject {
     private func grantWithdrawn(_ offer: CommandConsentOffer) {
         guard status.isActive, lastSessionID == offer.sessionID, targetToken == offer.targetToken else { return }
         cancelImageAcquisition()
+        forgetExchange()
         remote.consentsToText = false
         remote.consentsToImages = false
         remote.reviewsText = false
@@ -983,13 +1008,16 @@ public final class CommandSession: ObservableObject {
         Self.applyOutcomeFlags(d, to: &next)
         if requestSuperseded { next.canResume = false }
         if !d.isStale {
+            if d.flags.contains(.stepVerified) {
+                next.verifiedSteps += 1
+                recordVerifiedStep()
+            }
             switch d.effect {
             case .none:
                 if d.reason != .none { Self.record(d, in: &next) }
             case .highlight, .clarify, .explain, .complete, .interrupted, .requestApproval, .ended:
                 Self.record(d, in: &next)
             case .queryElements, .readFacts, .prepareDispatch, .verify, .preparePayload:
-                if d.reason == .stepVerified { recordVerifiedStep() }
                 if d.reason != .none { Self.record(d, in: &next) } else { next.effect = d.effect }
             case .perform, .transmit:
                 next.effect = d.effect
@@ -1063,9 +1091,10 @@ public final class CommandSession: ObservableObject {
     }
 
     /// Clears per-request presentation before a new request or resume.
-    private func beginRequest() {
+    private func beginRequest(resuming: Bool = false) {
         requestSuperseded = false
         var next = status
+        if !resuming { next.verifiedSteps = 0 }
         next.modelExplanation = nil
         next.providerFailure = nil
         next.accessibilityFailure = nil
@@ -1077,7 +1106,14 @@ public final class CommandSession: ObservableObject {
         candidates = []
         payload = nil
         payloadImage = nil
-        priorOutcomes = []
+        if !resuming {
+            taskSentImage = false
+            priorOutcomes = []
+            let context = modelFirstTask && remote.consentsToText ? previousExchange : nil
+            forgetExchange()
+            taskContext = context
+        }
+        observedFocus = .unknown
         lastPerformed = nil
     }
 
@@ -1090,7 +1126,10 @@ public final class CommandSession: ObservableObject {
         var summary = "\(action)"
         if let direction { summary += " \(direction)" }
         summary += " \(CommandRemotePayload.roleName(element?.role))"
-        if let label = element?.label { summary += " \"\(label)\"" }
+        if let label = element?.label, element?.isSecure == false {
+            let allowance = max(0, ProviderRequestLimits.priorOutcomeCharacters - summary.count - 16)
+            summary += " \"\(label.prefix(allowance))\""
+        }
         summary += ": verified"
         let clean = CommandRemotePayload.explanation(summary)
         guard clean.count <= ProviderRequestLimits.priorOutcomeCharacters else { return }
@@ -1278,13 +1317,14 @@ public final class CommandSession: ObservableObject {
             guard isCurrent(d) else { return }
             switch result {
             case .success(let snapshot):
-                let previous = (elements, elementsRevision)
+                let previous = (elements, elementsRevision, observedFocus)
+                observedFocus = snapshot.focus
                 elements = Dictionary(snapshot.elements.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 elementsRevision = snapshot.geometryRevision
                 let decision = apply { [engine, clock] () throws(CommandEngineError) in
                     try engine.submitElements(snapshot, requestID: d.requestID, generation: d.generation, now: clock.now())
                 }
-                if decision?.isStale ?? true { (elements, elementsRevision) = previous }
+                if decision?.isStale ?? true { (elements, elementsRevision, observedFocus) = previous }
             case .failure(let failure):
                 accessibilityFailed(failure, during: d, geometry: used)
             }
@@ -1298,15 +1338,20 @@ public final class CommandSession: ObservableObject {
             guard isCurrent(d) else { return }
             switch result {
             case .success(let facts):
+                // Bind both the button and the submission destination to what
+                // the user saw, even when the element ID and contents survive.
+                let plannedLabel = elements[d.elementID]?.label
+                let labelChanged = (action == .press && !Self.sameLabel(facts.label, plannedLabel))
+                    || (action == .confirmField && facts.label != plannedLabel)
                 switch d.effect {
                 case .readFacts:
                     apply { [engine, clock] () throws(CommandEngineError) in
-                        try engine.submitFacts(facts, requestID: d.requestID, generation: d.generation, now: clock.now())
+                        try engine.submitFacts(facts, requestID: d.requestID, generation: d.generation, labelChanged: labelChanged, now: clock.now())
                     }
                 case .prepareDispatch:
                     authorized[d.actionID] = facts
                     let decision = apply { [engine, clock] () throws(CommandEngineError) in
-                        try engine.authorizeDispatch(facts, actionID: d.actionID, generation: d.generation, now: clock.now())
+                        try engine.authorizeDispatch(facts, actionID: d.actionID, generation: d.generation, labelChanged: labelChanged, now: clock.now())
                     }
                     if decision?.effect != .perform { authorized[d.actionID] = nil }
                 default:
@@ -1338,6 +1383,8 @@ public final class CommandSession: ObservableObject {
         case .scroll?: primitive = d.direction.map(NativePrimitive.scroll)
         case .openMenu?: primitive = .openMenu
         case .insertText?: primitive = (try? engine.text(for: d.actionID)).flatMap { $0 }.map(NativePrimitive.insertText)
+        case .press?: primitive = .press
+        case .confirmField?: primitive = .confirmField
         case nil: primitive = nil
         }
         let geometry = await settledGeometry()
@@ -1425,6 +1472,12 @@ public final class CommandSession: ObservableObject {
         apply { [engine, clock] () throws(CommandEngineError) in try engine.escape(now: clock.now()) }
     }
 
+    /// Both labels present, non-blank and identical. A missing label never matches.
+    static func sameLabel(_ fresh: String?, _ planned: String?) -> Bool {
+        guard let fresh, let planned, !fresh.allSatisfy(\.isWhitespace) else { return false }
+        return fresh == planned
+    }
+
     private func isCurrent(_ d: CommandDecision) -> Bool {
         (try? engine.current().generation) == d.generation && status.isActive
     }
@@ -1471,9 +1524,17 @@ public final class CommandSession: ObservableObject {
             return
         }
         guard let action = d.action else { return }
+        if action == .confirmField || action == .insertText {
+            guard let text, !text.isEmpty, text.utf8.count == d.textLength else {
+                escape()
+                return
+            }
+        }
+        let element = elements[d.elementID]
         approval = CommandApproval(id: d.approvalID, kind: .action(action, direction: d.direction), elementID: d.elementID,
                                    bounds: d.bounds, geometryRevision: d.geometryRevision, text: text, preview: nil, image: nil,
-                                   isModelProposed: d.flags.contains(.modelProposed), expiresAt: d.deadline)
+                                   isModelProposed: d.flags.contains(.modelProposed), expiresAt: d.deadline,
+                                   label: element?.label, role: element?.role)
         showHighlight(d)
     }
 
@@ -1530,6 +1591,11 @@ public final class CommandSession: ObservableObject {
             }
         }
         guard isCurrent(d), targetToken == token else { return preparationEnded(preparation) }
+        if modelFirstTask, remote.consentsToImages, image == nil {
+            preparationEnded(preparation)
+            providerFailed(.cancelled, d)
+            return
+        }
         // Visual guidance is the image: without one nothing is prepared,
         // reviewed or sent. The engine explains (no prepared bytes exist, so
         // the non-zero digest it requires is never used).
@@ -1541,7 +1607,9 @@ public final class CommandSession: ObservableObject {
             return
         }
         let mapping = CommandRemotePayload(request: request, candidates: ids, elements: elements, image: image?.image,
-                                           priorOutcomes: priorOutcomes, allowsUnquotedText: modelFirstTask)
+                                           priorOutcomes: priorOutcomes, allowsUnquotedText: modelFirstTask,
+                                           mode: modelFirstTask ? d.mode : nil, focus: observedFocus,
+                                           partialElements: d.flags.contains(.partialElements), previousExchange: taskContext)
         let draft = mapping.draft
         let sequencer = sequencer, me = sequencerID
         let result = await enqueueRemote { [weak self] () async -> Result<PreparedProviderRequest, ProviderFailure>? in
@@ -1717,6 +1785,7 @@ public final class CommandSession: ObservableObject {
         payload = nil
         transmittedRequest = d.requestID
         let prepared = pending.prepared
+        if prepared.containsImage { taskSentImage = true }
         let approval = prepared.containsImage ? prepared.approve() : nil
         remoteWork = true
         remote.isBusy = true
@@ -1758,6 +1827,16 @@ public final class CommandSession: ObservableObject {
                     if !explanation.isEmpty { status.modelExplanation = explanation }
                 })
                 accepted = decision.map { !$0.isStale } ?? false
+                // Retain one completed text turn only. Never carry images, element IDs,
+                // rejected proposals, or an answer that lost its consent or task.
+                if let decision, accepted, self.modelFirstTask, !self.taskSentImage,
+                   self.remote.consentsToText, self.status.state == .ready,
+                   self.status.generation == decision.generation, self.targetToken == prepared.consent.targetToken,
+                   [.modelClarify, .modelDone, .located, .guideOnly].contains(decision.reason) {
+                    self.previousExchange = PreviousExchange(request: prepared.request.draft.instruction, response: explanation)
+                    self.taskContext = nil
+                    self.hasFollowUpContext = true
+                }
             case .failure(let failure):
                 accepted = self.providerFailed(failure, d)
             }
@@ -1825,6 +1904,7 @@ public final class CommandSession: ObservableObject {
         approval = nil
         candidates = []
         elements = [:]
+        observedFocus = .unknown
         authorized = [:]
         payload = nil
         payloadImage = nil
@@ -1836,6 +1916,7 @@ public final class CommandSession: ObservableObject {
         clearUnscopedGeometry()
         cancelWork()
         if assistant != nil, targetToken != nil { enqueueGenerationChange { await $0.endScope() } }
+        forgetExchange()
         remote.consentsToText = false
         remote.consentsToImages = false
         remote.reviewsText = false

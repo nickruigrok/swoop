@@ -31,6 +31,35 @@ const BOUNDS_TOLERANCE: f64 = 1.0;
 /// Largest accepted image dimension in pixels.
 const MAX_IMAGE_DIMENSION: u32 = 1 << 16;
 
+/// Keep traversal order for ordinary windows. Under the payload cap, prefer
+/// current focus, controls named in the goal and actionable elements over
+/// static decoration. Ranking never authorizes or selects an action.
+fn supplied_elements(snapshot: &Snapshot, request: &str) -> (Vec<u64>, bool) {
+    let mut eligible: Vec<_> = snapshot
+        .elements
+        .iter()
+        .filter(|e| e.is_eligible())
+        .collect();
+    let truncated = eligible.len() > MAX_SUPPLIED_ELEMENTS;
+    if truncated {
+        let goal = super::grammar::normalize_label(request);
+        eligible.sort_by_cached_key(|e| {
+            let named = e.label.as_deref().is_some_and(|label| {
+                let name = super::grammar::normalize_label(label);
+                !name.is_empty() && goal.contains(&name)
+            });
+            (
+                Some(e.id) != snapshot.focused_element_id,
+                !named,
+                e.actions == elements::Actions::NONE,
+                e.label.is_none(),
+            )
+        });
+    }
+    eligible.truncate(MAX_SUPPLIED_ELEMENTS);
+    (eligible.into_iter().map(|e| e.id).collect(), truncated)
+}
+
 /// Command decisions for one session owner. Not thread-safe: exactly one
 /// serialized caller (on macOS, one Swift actor) may use an instance.
 ///
@@ -124,12 +153,19 @@ impl Interruption {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Interpretation {
+    LocalFirst,
+    ModelFirst,
+}
+
 /// Debug output omits user text (see the manual `Debug` impl).
 struct Task {
     /// The stripped request. Held in memory only until the task ends.
     request: String,
     /// `None` for a request outside the local grammar.
     intent: Option<Intent>,
+    interpretation: Interpretation,
     pending: Pending,
     primitives: u32,
     model_requests: u32,
@@ -143,6 +179,10 @@ struct Task {
     last_proposal: Option<Proposal>,
     progressed: bool,
     uncertain: bool,
+    /// Provenance: an image accompanied one of this task's model requests.
+    /// Sticky for the task's lifetime, so whatever the model proposed from
+    /// it stays bound to image consent and image support.
+    image_sent: bool,
 }
 
 #[derive(Clone)]
@@ -209,11 +249,30 @@ enum Pending {
 }
 
 impl Pending {
+    /// Work addressed to the provider itself: a payload, its approval or a
+    /// request in flight. Model work goes on past it (see
+    /// [`Task::model_driven`]).
     fn is_remote(&self) -> bool {
         matches!(
             self,
             Self::Payload { .. } | Self::PayloadApproval { .. } | Self::Provider { .. }
         )
+    }
+
+    /// The planned primitive this step is about, if any.
+    fn action(&self) -> Option<&Planned> {
+        match self {
+            Self::Facts { action, .. }
+            | Self::ActionApproval { action, .. }
+            | Self::Dispatch { action, .. }
+            | Self::Perform { action, .. }
+            | Self::Verify { action, .. } => Some(action),
+            Self::None
+            | Self::Query { .. }
+            | Self::Payload { .. }
+            | Self::PayloadApproval { .. }
+            | Self::Provider { .. } => None,
+        }
     }
 }
 
@@ -223,6 +282,7 @@ impl fmt::Debug for Task {
         f.debug_struct("Task")
             .field("request_len", &self.request.len())
             .field("intent", &self.intent.as_ref().map(Intent::kind))
+            .field("interpretation", &self.interpretation)
             .field("pending", &self.pending)
             .field("primitives", &self.primitives)
             .field("model_requests", &self.model_requests)
@@ -231,6 +291,7 @@ impl fmt::Debug for Task {
             .field("purpose", &self.purpose)
             .field("supplied", &self.supplied.len())
             .field("uncertain", &self.uncertain)
+            .field("image_sent", &self.image_sent)
             .finish_non_exhaustive()
     }
 }
@@ -287,10 +348,33 @@ impl Task {
         }
     }
 
-    fn new(request: String, intent: Option<Intent>, now: u64) -> Self {
+    /// Provenance: whether model output steers, or is about to steer, this
+    /// task. True for the open path (only a model plans it), once any request
+    /// was transmitted, while remote work is pending, and for a model-proposed
+    /// primitive at any step: facts, approval, dispatch, perform or
+    /// verification, and through an interruption (the task keeps its
+    /// request count). A recognized local request that never consulted a
+    /// model is local-only and is never cancelled for remote reasons.
+    fn model_driven(&self) -> bool {
+        self.intent.is_none()
+            || self.model_requests > 0
+            || self.pending.is_remote()
+            || self
+                .pending
+                .action()
+                .is_some_and(|a| a.source == Source::Model)
+    }
+
+    fn new(
+        request: String,
+        intent: Option<Intent>,
+        interpretation: Interpretation,
+        now: u64,
+    ) -> Self {
         Self {
             request,
             intent,
+            interpretation,
             pending: Pending::None,
             primitives: 0,
             model_requests: 0,
@@ -304,6 +388,7 @@ impl Task {
             last_proposal: None,
             progressed: false,
             uncertain: false,
+            image_sent: false,
         }
     }
 
@@ -403,7 +488,9 @@ impl CommandSession {
     }
 
     /// The user text bound to `id`: the request for a payload `request_id` or
-    /// its approval, the literal for an insertion's request, approval or action ID.
+    /// its approval, the literal for an insertion's request, approval or action
+    /// ID, and the field contents a confirm-field approval would submit (its
+    /// approval ID only; read from a non-secure field for display in the prompt).
     #[must_use]
     pub fn text_for(&self, id: u64) -> Option<&str> {
         if id == 0 {
@@ -422,6 +509,14 @@ impl CommandSession {
             } => request.filter(|_| *approval_id == id || *request_id == id),
             Pending::Facts { request_id, action } => {
                 literal(action).filter(|_| *request_id == id || action.action_id == id)
+            }
+            Pending::ActionApproval {
+                approval_id,
+                action,
+                facts,
+                ..
+            } if action.kind == ActionKind::ConfirmField => {
+                facts.value.as_deref().filter(|_| *approval_id == id)
             }
             Pending::ActionApproval {
                 approval_id,
@@ -926,6 +1021,11 @@ impl CommandSession {
         task.uncertain = false;
         task.progressed = true;
         task.pending = Pending::None;
+        // A submission is final: the task ends here, so no later step (and no
+        // further model round) can submit again or act on what it caused.
+        if action.kind == ActionKind::ConfirmField {
+            return self.finish(now, Effect::Complete, Reason::Verified);
+        }
         match &task.intent {
             Some(Intent::FindSearchAndType(text)) if action.kind == ActionKind::Focus => {
                 let text = text.clone();
@@ -974,21 +1074,20 @@ impl CommandSession {
             return explain(self, Reason::BudgetExhausted, None);
         }
         let incomplete = task.snapshot.as_ref().is_none_or(|s| !s.complete);
-        let include_image = images && (purpose == Purpose::VisualGuide || incomplete);
+        // A goal's every step re-plans from a fresh observation, so with the
+        // image opt-in each payload asks for a newly captured image: the one
+        // from an earlier step (`task.image`, cleared below) is never reused.
+        let include_image = images
+            && (purpose == Purpose::VisualGuide
+                || incomplete
+                || task.interpretation == Interpretation::ModelFirst);
         if purpose == Purpose::VisualGuide && !include_image {
             return explain(self, fallback, capability);
         }
-        let supplied: Vec<u64> = task
+        let (supplied, truncated) = task
             .snapshot
             .as_ref()
-            .map(|s| {
-                s.elements
-                    .iter()
-                    .filter(|e| e.is_eligible())
-                    .take(MAX_SUPPLIED_ELEMENTS)
-                    .map(|e| e.id)
-                    .collect()
-            })
+            .map(|snapshot| supplied_elements(snapshot, &task.request))
             .unwrap_or_default();
         let request_id = next_id(&mut self.last_id);
         task.purpose = purpose;
@@ -1010,6 +1109,9 @@ impl CommandSession {
         d.request_id = request_id;
         d.candidate_count = saturating_u32(self.candidates.len());
         d.text_length = text_length;
+        if incomplete || truncated {
+            d.flags |= flags::PARTIAL_ELEMENTS;
+        }
         if include_image {
             d.flags |= flags::INCLUDE_IMAGE;
         }
@@ -1053,6 +1155,7 @@ impl CommandSession {
             return d;
         }
         task.model_requests += 1;
+        task.image_sent |= task.image.is_some();
         task.pending = Pending::Provider {
             request_id,
             deadline: now.saturating_add(provider_ns),
@@ -1067,6 +1170,79 @@ impl CommandSession {
         if with_image {
             d.flags |= flags::INCLUDE_IMAGE;
         }
+        d
+    }
+
+    /// Why the current model-driven task may not go on, if it may not: text
+    /// consent, credentials or the provider are gone, or an image steered it
+    /// and image support or image consent is gone. `None` without a task or
+    /// for a local-only task. Re-read at every step that would act on model
+    /// output, not trusted from when the model answered.
+    fn model_refusal(&self) -> Option<(Reason, Option<Capability>)> {
+        let task = self.task().filter(|t| t.model_driven())?;
+        let consent = self.consent();
+        if !consent.text {
+            Some((Reason::ConsentChanged, None))
+        } else if !self
+            .capabilities
+            .get(Capability::CredentialStorage)
+            .is_available()
+        {
+            Some((
+                Reason::RemoteUnavailable,
+                Some(Capability::CredentialStorage),
+            ))
+        } else if !self.remote_ready() {
+            Some((Reason::RemoteUnavailable, None))
+        } else if task.image_sent && !self.remote.supports_images {
+            Some((Reason::ProviderChanged, None))
+        } else if task.image_sent && !consent.images {
+            Some((Reason::ConsentChanged, None))
+        } else {
+            None
+        }
+    }
+
+    /// Ends the current task because the authority behind its model work was
+    /// withdrawn. Pending facts, approvals and dispatches are discarded under
+    /// a new generation, so no approval, `PrepareDispatch` or `Perform`
+    /// issued for them is honoured. A `Perform` outstanding stays
+    /// `in_flight` until reported, and anything that may have taken effect
+    /// unverified (an outstanding or submitted primitive, here or in an
+    /// interruption) is reported with `UNCERTAIN_EFFECT`.
+    fn cancel_model_work(
+        &mut self,
+        now: u64,
+        reason: Reason,
+        capability: Option<Capability>,
+    ) -> Decision {
+        let before = self.generation;
+        let interrupted = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.interruption.is_some());
+        let mut d = if interrupted {
+            let mut uncertain = false;
+            if let Some(active) = self.active.as_mut() {
+                uncertain = active.drop_work();
+                active.state = State::Ready;
+                active.idle_since = now;
+            }
+            self.candidates.clear();
+            let mut d = self.decision(Effect::Explain, reason);
+            d.cleanup = cleanup::TASK;
+            if uncertain {
+                d.flags |= flags::UNCERTAIN_EFFECT;
+            }
+            d
+        } else {
+            self.finish(now, Effect::Explain, reason)
+        };
+        if self.generation == before {
+            self.generation += 1;
+        }
+        d.generation = self.generation;
+        d.capability = capability;
         d
     }
 }

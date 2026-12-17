@@ -494,3 +494,17 @@ extension TakeoverMonitorTests {
         #expect(shared.state.isInputObservationReliable)
     }
 }
+
+@Test("Double Escape needs two consecutive presses within half a second and resets after a stop")
+func doubleEscapeStopsOnce() {
+    var gesture = DoubleEscapeGesture()
+    let stops = [
+        gesture.press(isEscape: true, at: 1),
+        gesture.press(isEscape: false, at: 2),
+        gesture.press(isEscape: true, at: 3),
+        gesture.press(isEscape: true, at: 500_000_004),
+        gesture.press(isEscape: true, at: 1_000_000_004),
+        gesture.press(isEscape: true, at: 1_000_000_005)
+    ]
+    #expect(stops == [false, false, false, false, true, false])
+}

@@ -56,15 +56,24 @@ impl CommandSession {
         if !selection.supports_images {
             active.consent.images = false;
         }
-        let remote_work = active.task.as_ref().is_some_and(|t| t.pending.is_remote());
+        // Model work, not just a request in flight: a model-proposed primitive
+        // awaiting facts, approval, dispatch or verification, or an
+        // interrupted model task, ends with the provider it came from.
+        let model_work = active.task.as_ref().is_some_and(Task::model_driven);
         let image_work = active.task.as_ref().is_some_and(Task::image_work);
-        if remote_work && !policy::remote_ready(&self.capabilities, &selection, active.consent) {
-            let d = self.finish(now, Effect::Explain, Reason::RemoteUnavailable);
+        let image_sent = active.task.as_ref().is_some_and(|t| t.image_sent);
+        if model_work && !policy::remote_ready(&self.capabilities, &selection, active.consent) {
+            let d = self.cancel_model_work(now, Reason::RemoteUnavailable, None);
             return Ok(after_expiry(expired, d));
         }
         if image_work && let Some((reason, capability)) = self.image_refusal() {
             let mut d = self.finish(now, Effect::Explain, reason);
             d.capability = capability;
+            return Ok(after_expiry(expired, d));
+        }
+        // A proposal made from an image does not outlive image support.
+        if image_sent && !selection.supports_images {
+            let d = self.cancel_model_work(now, Reason::ProviderChanged, None);
             return Ok(after_expiry(expired, d));
         }
         let d = self.decision(Effect::None, Reason::None);
@@ -117,8 +126,12 @@ impl CommandSession {
         let revoked =
             (active.consent.text && !granted.text) || (active.consent.images && !granted.images);
         active.consent = granted;
-        if revoked && active.task.as_ref().is_some_and(|t| t.pending.is_remote()) {
-            let d = self.finish(now, Effect::Explain, Reason::ConsentChanged);
+        // Revocation ends every model-driven task, wherever it is: a payload,
+        // its approval or a request in flight, and equally a model-proposed
+        // primitive awaiting facts, approval, dispatch or verification, or an
+        // interrupted model task. Local-only tasks are unaffected.
+        if revoked && active.task.as_ref().is_some_and(Task::model_driven) {
+            let d = self.cancel_model_work(now, Reason::ConsentChanged, None);
             return Ok(after_expiry(expired, d));
         }
         let mut d = self.decision(Effect::None, Reason::ConsentChanged);

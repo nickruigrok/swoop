@@ -111,6 +111,7 @@ struct SessionVisualFallbackTests {
         h.controller.exclusionsChanged([])
         await h.settle()
         #expect(h.command.remote.isAvailable)
+        h.controller.setModelFirst(false)
         await h.submit(findSettings)
         let prompt = try #require(h.controller.consentPrompt)
         await h.controller.allowRemoteAndSend(prompt, allowingImages: true, reviewingText: false)
@@ -557,6 +558,7 @@ final class VisualHarness {
         await remote.ready()
         #expect(await controller.start())
         await settle()
+        controller.setModelFirst(false)
         #expect(command.remote.isAvailable)
     }
 

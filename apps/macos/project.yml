@@ -105,7 +105,7 @@ targets:
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
         INFOPLIST_KEY_NSHumanReadableCopyright: "Swoop contributors · AGPL-3.0-only"
         CODE_SIGN_ENTITLEMENTS: Config/Swoop.entitlements
-        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Swoop listens while you hold the talk button or shortcut to turn speech into a command."
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Swoop listens for spoken requests while you hold the talk button or shortcut, or when you start hands-free mode."
         INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "Swoop converts speech to text on this Mac. Audio stays on your device."
         ENABLE_HARDENED_RUNTIME: YES
 

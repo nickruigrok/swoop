@@ -30,7 +30,8 @@ impl Mode {
 }
 
 /// The only native primitives v1 can dispatch. Values are ABI tags.
-/// There is deliberately no click, key, shortcut or coordinate primitive.
+/// There is deliberately no click, key, shortcut or coordinate primitive:
+/// `Press` is the control's own semantic press operation, never a pointer event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum ActionKind {
@@ -41,6 +42,17 @@ pub enum ActionKind {
     OpenMenu = 3,
     /// Inserts text the user supplied, once, at the verified selection.
     InsertText = 4,
+    /// Presses one labeled, actionable plain button through its exposed
+    /// press operation (since ABI 9). Only a model may propose it, and every
+    /// press needs single-use approval. Its effect is application-defined and
+    /// cannot be observed, so it is never verified: the task stops with
+    /// `Unverified` and an uncertain effect after the dispatch is submitted.
+    Press = 5,
+    /// Submits the focused, non-secure single-line field through the
+    /// confirm operation the field itself exposes (`AXConfirm`), once. Never
+    /// a key event and never a fallback. Always needs approval, is refused
+    /// unless the field's value is readable, and ends its task when done.
+    ConfirmField = 6,
 }
 
 impl ActionKind {
@@ -52,6 +64,8 @@ impl ActionKind {
             Self::Scroll => Actions::SCROLL,
             Self::OpenMenu => Actions::OPEN_MENU,
             Self::InsertText => Actions::INSERT_TEXT,
+            Self::Press => Actions::PRESS,
+            Self::ConfirmField => Actions::CONFIRM,
         }
     }
 
@@ -63,14 +77,32 @@ impl ActionKind {
             Self::Scroll => role == Role::ScrollArea,
             Self::OpenMenu => role == Role::MenuButton,
             Self::InsertText => role.is_editable(),
+            Self::Press => role == Role::Button,
+            Self::ConfirmField => role.is_single_line_field(),
         };
         role_ok && actions.contains(self.required_action())
     }
 
-    /// Eligible element (visible, enabled, non-secure) with a matching role and operation.
+    /// Eligible element (visible, enabled, non-secure) with a matching role
+    /// and operation. A press target must also carry an approved label, so
+    /// the approval can name exactly what is pressed.
     #[must_use]
     pub fn eligible_target(self, element: &Element) -> bool {
-        element.is_eligible() && self.supported_by(element.role, element.actions)
+        element.is_eligible()
+            && self.supported_by(element.role, element.actions)
+            && (self != Self::Press
+                || element
+                    .label
+                    .as_deref()
+                    .is_some_and(|l| !l.trim().is_empty()))
+    }
+
+    /// Whether the primitive has a postcondition fresh facts can confirm.
+    /// A press has none: after a submitted press the task stops, uncertain,
+    /// and is never replayed.
+    #[must_use]
+    pub fn has_observable_effect(self) -> bool {
+        self != Self::Press
     }
 }
 
@@ -83,12 +115,15 @@ pub enum Source {
     Model,
 }
 
-/// Text insertion and every model-proposed mutation need single-use approval.
-/// A direct local request authorizes only focus, one scroll increment and
-/// opening a known non-destructive menu.
+/// Inserting text, pressing a button, submitting a field and all model actions need
+/// single-use approval. A direct local request authorizes only focus, one
+/// scroll increment and opening a known non-destructive menu.
 #[must_use]
 pub fn requires_approval(kind: ActionKind, source: Source) -> bool {
-    kind == ActionKind::InsertText || source == Source::Model
+    matches!(
+        kind,
+        ActionKind::InsertText | ActionKind::Press | ActionKind::ConfirmField
+    ) || source == Source::Model
 }
 
 /// Capabilities that must all be available before Act can be enabled.

@@ -26,7 +26,7 @@ struct AccessibilitySnapshotTests {
         #expect(search.isEnabled && search.isVisible && !search.isSecure)
 
         #expect(snapshot.element(labeled: "Save").count == 2, "duplicates are reported, never deduplicated")
-        #expect(snapshot.element(labeled: "Save").allSatisfy { $0.role == .button && $0.actions == [.focus] })
+        #expect(snapshot.element(labeled: "Save").allSatisfy { $0.role == .button && $0.actions == [.focus, .press] })
 
         let filters = try #require(snapshot.element(labeled: "Filters").first)
         #expect(filters.role == .menuButton)
@@ -535,5 +535,32 @@ extension AccessibilitySnapshotTests {
         #expect(snapshot.incompleteness == .unreadableSubtree)
         #expect(!scene.backend.reads.contains { $0.1 == child })
         _ = button
+    }
+}
+
+extension AccessibilitySnapshotTests {
+    @Test("Press is offered only for an AXButton exposing AXPress, never a pop-up or secure control")
+    func pressOperation() async throws {
+        let scene = AXFixtureScene()
+        let f = AXFixtureScene.windowFrame
+        // A pop-up button without AXShowMenu reads as a button but is never pressable.
+        scene.backend.add("AXPopUpButton", in: scene.toolbar, frame: CGRect(x: f.minX + 450, y: f.minY + 5, width: 60, height: 24),
+                          title: "Sort", settable: ["AXFocused"], actions: ["AXPress"])
+        // A button without AXPress exposes no press.
+        scene.backend.add("AXButton", in: scene.toolbar, frame: CGRect(x: f.minX + 520, y: f.minY + 5, width: 60, height: 24),
+                          title: "Inert", settable: ["AXFocused"], actions: [])
+        let service = try await scene.scopedService()
+        let snapshot = try await service.snapshot(generation: 1, geometry: scene.geometry).get()
+        let sort = try #require(snapshot.element(labeled: "Sort").first)
+        #expect(sort.role == .button)
+        #expect(!sort.actions.contains(.press))
+        let inert = try #require(snapshot.element(labeled: "Inert").first)
+        #expect(inert.role == .button && !inert.actions.contains(.press))
+        #expect(snapshot.element(labeled: "Filters").first?.actions.contains(.press) == false)
+        let save = try #require(snapshot.element(labeled: "Save").first)
+        let facts = try await service.facts(for: save.id, content: .needed(for: .press), geometry: scene.geometry).get()
+        #expect(facts.label == "Save")
+        #expect(facts.actions.contains(.press))
+        #expect(!facts.description.contains("Save"), "labels are redacted from descriptions")
     }
 }

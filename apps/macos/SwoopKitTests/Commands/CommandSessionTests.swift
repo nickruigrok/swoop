@@ -561,3 +561,77 @@ struct CommandSessionTests {
         #expect(assistant.drafts.isEmpty)
     }
 }
+
+// MARK: - Model-proposed press
+
+extension CommandSessionTests {
+    private nonisolated static func pressSave(_ draft: ProviderRequestDraft) -> String {
+        draft.priorOutcomes.isEmpty
+            ? ScriptedRemote.proposal("press", element: DraftAnsweringAssistant.id(of: "Save", in: draft), message: "Save it")
+            : ScriptedRemote.proposal("done")
+    }
+
+    @Test("Act: a model-proposed press asks first, presses once and ends as Couldn't verify, uncertain")
+    func modelProposedPress() async throws {
+        let assistant = DraftAnsweringAssistant { Self.pressSave($0) }
+        let h = try CommandHarness(assistant: assistant)
+        await h.startActing()
+        await h.session.selectModel(ScriptedRemote.connection, ScriptedRemote.selection(), signedIn: true)
+        try await h.grantConsent()
+        await h.submit("save my work")
+
+        let draft = try #require(assistant.drafts.first)
+        #expect(draft.elements.first { $0.label == "Save" }?.actions.contains(.press) == true)
+        #expect(draft.elements.first { $0.label == "Filters" }?.actions.contains(.press) == false)
+        let approval = try #require(h.session.approval)
+        #expect(approval.kind == .action(.press, direction: nil))
+        #expect(approval.isModelProposed)
+        #expect(approval.label == "Save")
+        #expect(approval.role == .button)
+        #expect(h.session.highlight?.label == "Save", "the target is highlighted while the person decides")
+        #expect(h.mutations.isEmpty)
+
+        h.session.approve(approval)
+        await h.session.settle()
+        #expect(h.mutations == [.press])
+        #expect(h.mutatedNodes == [h.scene.saveB], "the focused Save button is the first one described")
+        #expect(h.session.status.effect == .complete)
+        #expect(h.session.status.reason == .unverified)
+        #expect(h.session.status.effectUncertain)
+        #expect(assistant.drafts.count == 1, "an unverifiable press never continues the goal")
+        #expect(h.scene.gate.state.phase == .idle)
+    }
+
+    @Test("A press whose button was relabeled after approval is refused without effect")
+    func relabeledPress() async throws {
+        let assistant = DraftAnsweringAssistant { Self.pressSave($0) }
+        let h = try CommandHarness(assistant: assistant)
+        await h.startActing()
+        await h.session.selectModel(ScriptedRemote.connection, ScriptedRemote.selection(), signedIn: true)
+        try await h.grantConsent()
+        await h.submit("save my work")
+        let approval = try #require(h.session.approval)
+        for node in [h.scene.saveA, h.scene.saveB] { h.scene.backend.set("AXTitle", .string("Delete"), on: node) }
+        h.session.approve(approval)
+        await h.session.settle()
+        #expect(h.mutations.isEmpty)
+        #expect(h.session.status.reason == .targetChanged)
+        #expect(!h.session.status.effectUncertain)
+    }
+
+    @Test("Guide: a model-proposed press is only a highlight")
+    func guidePress() async throws {
+        let assistant = DraftAnsweringAssistant { Self.pressSave($0) }
+        let h = try CommandHarness(assistant: assistant)
+        await h.start()
+        await h.session.selectModel(ScriptedRemote.connection, ScriptedRemote.selection(), signedIn: true)
+        try await h.grantConsent()
+        await h.submit("save my work")
+        #expect(h.session.status.effect == .highlight)
+        #expect(h.session.status.reason == .guideOnly)
+        #expect(h.session.highlight?.label == "Save")
+        #expect(h.session.highlight?.isModelProposed == true)
+        #expect(h.session.approval == nil)
+        #expect(h.mutations.isEmpty)
+    }
+}

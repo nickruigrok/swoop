@@ -1,5 +1,5 @@
 /*
- * Swoop command decisions C ABI, version 8.
+ * Swoop command decisions C ABI, version 9.
  *
  * SPDX-License-Identifier: AGPL-3.0-only
  *
@@ -42,7 +42,7 @@
 extern "C" {
 #endif
 
-#define SWOOP_COMMANDS_ABI_VERSION 8
+#define SWOOP_COMMANDS_ABI_VERSION 9
 #define SWOOP_CMD_NO_DEADLINE UINT64_MAX
 #define SWOOP_CMD_NO_CAPABILITY UINT32_MAX
 #define SWOOP_CMD_CAPABILITY_SLOTS 16
@@ -212,11 +212,23 @@ typedef int32_t SwoopCommandStatus;
 #define SWOOP_CMD_INTENT_OPEN 8             /* outside the local grammar */
 
 /* Native primitives (decision `action`; 0 = none). There is no click, key,
- * shortcut or coordinate primitive. */
+ * shortcut or coordinate primitive: PRESS is the control's own semantic press
+ * operation (AXPress on macOS), never a pointer event. */
 #define SWOOP_CMD_ACTION_FOCUS 1
 #define SWOOP_CMD_ACTION_SCROLL 2           /* one small native increment */
 #define SWOOP_CMD_ACTION_OPEN_MENU 3        /* known non-destructive menu only */
 #define SWOOP_CMD_ACTION_INSERT_TEXT 4      /* user text from copy_text, once */
+/* Since version 9. Only a model proposal (SWOOP_CMD_PROPOSAL_PRESS) plans it,
+ * only in Act, only for an eligible ROLE_BUTTON exposing ACTIONS_PRESS with a
+ * non-blank label, and always behind single-use approval and a fresh
+ * PREPARE_DISPATCH re-read (report FACT_LABEL_CHANGED if the label is no
+ * longer the snapshot's). In Guide it is a HIGHLIGHT with reason GUIDE_ONLY.
+ * A press has no observable postcondition: after report_dispatch(SUBMITTED)
+ * the task ends at once with COMPLETE / UNVERIFIED and UNCERTAIN_EFFECT (no
+ * VERIFY, no next goal step, never replayed). NOT_PERFORMED explains
+ * NATIVE_FAILED as for any primitive. */
+#define SWOOP_CMD_ACTION_PRESS 5            /* one labeled plain button, approved */
+#define SWOOP_CMD_ACTION_CONFIRM_FIELD 6    /* AXConfirm on the focused non-secure field, once */
 
 /* Scroll direction (0 = none) */
 #define SWOOP_CMD_DIRECTION_UP 1
@@ -239,6 +251,8 @@ typedef int32_t SwoopCommandStatus;
 #define SWOOP_CMD_FLAG_RESUMABLE 32
 #define SWOOP_CMD_FLAG_UNCERTAIN_EFFECT 64
 #define SWOOP_CMD_FLAG_HAS_BOUNDS 128
+#define SWOOP_CMD_FLAG_PARTIAL_ELEMENTS 512 /* PREPARE_PAYLOAD only: incomplete control list */
+#define SWOOP_CMD_FLAG_STEP_VERIFIED 256  /* one step succeeded, even if a budget ended the task */
 
 /* Element roles. Report MENU_BUTTON only for controls whose exposed
  * operation opens a menu without side effects. */
@@ -255,6 +269,8 @@ typedef int32_t SwoopCommandStatus;
 #define SWOOP_CMD_ACTIONS_SCROLL 2
 #define SWOOP_CMD_ACTIONS_OPEN_MENU 4
 #define SWOOP_CMD_ACTIONS_INSERT_TEXT 8
+#define SWOOP_CMD_ACTIONS_PRESS 16          /* since 9: an actionable plain button's press */
+#define SWOOP_CMD_ACTIONS_CONFIRM 32        /* non-secure single-line field exposing AXConfirm */
 
 /* Element and fact flags (bits) */
 #define SWOOP_CMD_ELEMENT_ENABLED 1
@@ -268,6 +284,7 @@ typedef int32_t SwoopCommandStatus;
 #define SWOOP_CMD_FACT_AT_SCROLL_END 256
 #define SWOOP_CMD_FACT_MENU_STATE_READABLE 512
 #define SWOOP_CMD_FACT_MENU_OPEN 1024
+#define SWOOP_CMD_FACT_LABEL_CHANGED 2048   /* since 9: approved label differs from the snapshot's */
 
 #define SWOOP_CMD_SNAPSHOT_COMPLETE 1       /* the enumeration covered the whole window */
 
@@ -307,6 +324,8 @@ typedef int32_t SwoopCommandStatus;
 #define SWOOP_CMD_PROPOSAL_CLARIFY 6
 #define SWOOP_CMD_PROPOSAL_DONE 7
 #define SWOOP_CMD_PROPOSAL_UNSUPPORTED 8
+#define SWOOP_CMD_PROPOSAL_PRESS 9          /* since 9: FIELD_ELEMENT only */
+#define SWOOP_CMD_PROPOSAL_CONFIRM_FIELD 10 /* element only: the focused field */
 #define SWOOP_CMD_FIELD_ELEMENT 1
 #define SWOOP_CMD_FIELD_DIRECTION 2
 #define SWOOP_CMD_FIELD_TEXT 4
@@ -536,7 +555,13 @@ SwoopCommandStatus swoop_commands_submit_elements(SwoopCommands *handle, const S
  * insertion is held to less: unreadable evidence waits, and at the deadline
  * the outcome is COMPLETE / UNVERIFIED with UNCERTAIN_EFFECT (never a replay).
  * Dispatch facts after an approval must have a newer observation_sequence
- * than the approved facts, else TARGET_CHANGED and nothing is performed. */
+ * than the approved facts, else TARGET_CHANGED and nothing is performed.
+ * CONFIRM_FIELD facts must show the field focused (else FOCUS_CHANGED) with a
+ * readable value (else VALUE_UNREADABLE), and at dispatch the value approved
+ * (else TARGET_CHANGED). Only a response of the field verifies it: its value
+ * changed, focus moved to another element, it was hidden or became blocked.
+ * Anything else ends COMPLETE / UNVERIFIED at the deadline; a verified
+ * submission completes the task. Neither is ever repeated. */
 SwoopCommandStatus swoop_commands_submit_facts(SwoopCommands *handle, uint64_t request_id, uint64_t generation,
                                                const SwoopCommandFacts *facts, const uint8_t *value,
                                                size_t value_length, uint64_t now_ns, SwoopCommandDecision *out);
@@ -601,9 +626,10 @@ SwoopCommandStatus swoop_commands_poll(SwoopCommands *handle, uint64_t now_ns, S
 /* Copy-out helpers. Both always report the full size. They return
  * SWOOP_CMD_ERR_CAPACITY when the buffer is NULL or too small and
  * copy_text returns SWOOP_CMD_ERR_STALE when `id` is not current.
- * copy_text: the request (payload request or approval ID) or the literal
- * (insertion request, approval or action ID). The text lives in memory only
- * until the task ends; never log or persist it. */
+ * copy_text: the request (payload request or approval ID), the literal
+ * (insertion request, approval or action ID) or, for a CONFIRM_FIELD
+ * approval ID, the field contents that would be submitted. The text lives in
+ * memory only until the task ends; never log or persist it. */
 SwoopCommandStatus swoop_commands_copy_text(SwoopCommands *handle, uint64_t id, uint8_t *buffer,
                                             size_t capacity, size_t *out_length);
 SwoopCommandStatus swoop_commands_copy_candidates(SwoopCommands *handle, uint64_t *ids, size_t capacity,

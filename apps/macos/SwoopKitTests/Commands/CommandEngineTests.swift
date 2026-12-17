@@ -9,7 +9,7 @@ struct CommandEngineTests {
     @Test("The linked core speaks the command ABI this app was built for")
     func abiVersion() throws {
         #expect(CommandEngine.linkedABIVersion == CommandEngine.expectedABIVersion)
-        #expect(CommandEngine.expectedABIVersion == 8)
+        #expect(CommandEngine.expectedABIVersion == 9)
         _ = try CommandEngine()
     }
 
@@ -26,6 +26,9 @@ struct CommandEngineTests {
         #expect(CommandProviderFailure.missingCredentials.rawValue == UInt32(SWOOP_CMD_PROVIDER_MISSING_CREDENTIALS))
         #expect(AccessibilityRole.scrollArea.rawValue == UInt32(SWOOP_CMD_ROLE_SCROLL_AREA))
         #expect(AccessibilityActions.insertText.rawValue == UInt32(SWOOP_CMD_ACTIONS_INSERT_TEXT))
+        #expect(AccessibilityActions.press.rawValue == UInt32(SWOOP_CMD_ACTIONS_PRESS))
+        #expect(CommandAction.press.rawValue == UInt32(SWOOP_CMD_ACTION_PRESS))
+        #expect(CommandEngine.Proposal.Kind.press.rawValue == UInt32(SWOOP_CMD_PROPOSAL_PRESS))
         #expect(ObservedInputDestination.unknown.rawValue == UInt32(SWOOP_CMD_DESTINATION_UNKNOWN))
     }
 
@@ -182,5 +185,61 @@ struct CommandRemotePayloadTests {
         #expect(CommandRemotePayload.failureCode(.notSignedIn) == .missingCredentials)
         #expect(CommandRemotePayload.failureCode(.invalidResponse(.unknownElement)) == .invalidResponse)
         #expect(CommandRemotePayload.failureCode(.superseded) == .cancelled)
+    }
+}
+
+@Suite("Submitting a field: bridge and payload")
+struct ConfirmFieldBridgeTests {
+    private func element(_ id: UInt64, _ role: AccessibilityRole, _ label: String, _ actions: AccessibilityActions,
+                         secure: Bool = false) -> AccessibilityElement {
+        AccessibilityElement(id: id, parentID: 0, role: role, actions: actions, isEnabled: true, isVisible: true, isSecure: secure,
+                             bounds: CGRect(x: 0, y: 0, width: 10, height: 10), label: label)
+    }
+
+    @Test("Swift tags match the header")
+    func tags() {
+        #expect(CommandAction.confirmField.rawValue == UInt32(SWOOP_CMD_ACTION_CONFIRM_FIELD))
+        #expect(AccessibilityActions.confirm.rawValue == UInt32(SWOOP_CMD_ACTIONS_CONFIRM))
+        #expect(CommandEngine.Proposal.Kind.confirmField.rawValue == UInt32(SWOOP_CMD_PROPOSAL_CONFIRM_FIELD))
+        #expect(CommandAction.confirmField.factsContent == .value)
+        #expect(AccessibilityFactsContent.needed(for: .confirmField) == .value)
+        #expect(NativePrimitive.confirmField.requiredAction == .confirm)
+        #expect(ProposalSchema.kinds.contains("confirmField"))
+    }
+
+    @Test("Submission is offered only for the focused, non-secure single-line field that lists it")
+    func offered() {
+        let elements: [UInt64: AccessibilityElement] = [
+            10: element(10, .textField, "Message", [.focus, .insertText, .confirm]),
+            11: element(11, .searchField, "Search", [.focus, .confirm]),
+            12: element(12, .textArea, "Notes", [.focus, .insertText, .confirm]),
+            13: element(13, .textField, "Password", [.focus, .confirm], secure: true),
+            14: element(14, .textField, "Name", [.focus, .insertText]),
+        ]
+        func offered(focus: UInt64?) -> [Set<ProposalElementAction>] {
+            CommandRemotePayload(request: "send it", candidates: [10, 11, 12, 13, 14], elements: elements, image: nil,
+                                 focus: focus.map(AccessibilityFocus.element) ?? .unknown).draft.elements.map(\.actions)
+        }
+        #expect(offered(focus: 10)[0] == [.highlight, .focus, .insertUserText, .confirmField])
+        #expect(offered(focus: 10)[1...].allSatisfy { !$0.contains(.confirmField) })
+        #expect(offered(focus: 11)[1].contains(.confirmField))
+        #expect(offered(focus: nil).allSatisfy { !$0.contains(.confirmField) })
+        #expect(!offered(focus: 12)[2].contains(.confirmField), "a text area")
+        #expect(offered(focus: 13)[3] == [.highlight], "a secure field")
+        #expect(!offered(focus: 14)[4].contains(.confirmField), "not listed")
+    }
+
+    @Test("A submission proposal maps to the core kind with only its element")
+    func mapping() {
+        let elements: [UInt64: AccessibilityElement] = [10: element(10, .textField, "Message", [.focus, .confirm])]
+        let payload = CommandRemotePayload(request: "send it", candidates: [10], elements: elements, image: nil, focus: .element(10))
+        func mapped(_ id: String) -> CommandEngine.Proposal {
+            payload.proposal(for: ProviderProposal(requestID: ProviderRequestID(), generation: ProviderGeneration(1),
+                                                   action: .confirmField(elementID: id), explanation: ""), requestID: 3, generation: 4)
+        }
+        let p = mapped("e1")
+        #expect(p.kind == .confirmField && p.elementReference == 1)
+        #expect(p.text == nil && p.direction == nil && p.rect == nil)
+        #expect(mapped("e9").elementReference == UInt32.max, "an unknown element stays unknown for the core to reject")
     }
 }

@@ -40,7 +40,15 @@ final class SessionController: ObservableObject {
         /// The image source's ledger: why an image was withheld, for the panel.
         var imageLedger: PayloadImageLedger?
         var clock: any CommandClock = SystemCommandClock()
-        var configuration = CommandEngine.Configuration()
+        var configuration: CommandEngine.Configuration = {
+            var configuration = CommandEngine.Configuration()
+            // Eight actions, a fresh observation after each, and a final answer.
+            configuration.maximumModelRequests = 9
+            configuration.maximumResolutions = 12
+            configuration.providerTimeout = 30_000_000_000
+            configuration.taskBudget = 90_000_000_000
+            return configuration
+        }()
         /// Fresh window-server metadata for the selected window. Never prompts.
         /// Production reads it off the main thread.
         var lookupWindow: @MainActor (CGWindowID) async -> WindowDescriptor?
@@ -104,6 +112,7 @@ final class SessionController: ObservableObject {
     @Published private(set) var act: ActAvailability = .missing(.semanticAccess, .permissionRequired)
     @Published private(set) var consentPrompt: ConsentPrompt?
     @Published private(set) var modelFirst = false
+    private var interpretationChosen = false
     @Published private var grantingConsent = false
 
     /// A local-first grant must never silently expand to cover every request.
@@ -115,7 +124,9 @@ final class SessionController: ObservableObject {
     }
 
     func setModelFirst(_ enabled: Bool) {
-        guard canChangeInterpretation, enabled != modelFirst else { return }
+        guard canChangeInterpretation else { return }
+        interpretationChosen = true
+        guard enabled != modelFirst else { return }
         endInteraction()
         modelFirst = enabled
     }
@@ -137,6 +148,8 @@ final class SessionController: ObservableObject {
     /// Why the image for the current request was withheld, if it was. Holds
     /// only while the engine is still in the generation it was requested in.
     @Published private(set) var imageWithheld: PayloadImageLedger.Withheld?
+    /// The window images opt-in is being changed (see ``setGoalImages(_:)``).
+    @Published private(set) var changingGoalImages = false
     /// The engine's highlight while the overlay can place it: the window is
     /// on screen and the scope holds its current frame. Once placement is
     /// lost it stays hidden until the engine publishes a highlight again.
@@ -163,9 +176,22 @@ final class SessionController: ObservableObject {
     /// to it, and its interaction. Only that answer may offer the consent
     /// card, once, and only while the interaction is current.
     private var consentCandidate: (request: String, interaction: UInt64)?
+    func syncConversation(_ conversation: VoiceConversationController, choosingTarget: Bool, responseID: UInt64) {
+        guard let command, !shutDown else { return }
+        if choosingTarget || command.status.state == .interrupted { conversation.stop(.interrupted) }
+        conversation.update(VoiceConversationSession(
+            status: command.status, hasApproval: command.approval != nil,
+            blocked: choosingTarget || blocksConversation, responseID: responseID))
+    }
+
+    var blocksConversation: Bool {
+        starting || shutDown || isReturningFocus || grantingConsent || changingGoalImages
+            || consentPrompt != nil || pendingConsent != nil || command?.hasQueuedAction == true
+    }
+
     /// A consent card that waits for the offer to be re-issued (a provider
     /// change is still running), bound to its interaction.
-    private var pendingConsent: (request: String, interaction: UInt64, purpose: ConsentPrompt.Purpose)?
+    @Published private var pendingConsent: (request: String, interaction: UInt64, purpose: ConsentPrompt.Purpose)?
     private var pollTask: Task<Void, Never>?
     private var remoteTail: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
@@ -625,7 +651,7 @@ final class SessionController: ObservableObject {
         defer { grantingConsent = false }
         // The visual card grants exactly one thing: images, which also need
         // Screen Recording now. Without both the card stays and nothing is granted.
-        if prompt.purpose == .visualFallback {
+        if prompt.purpose == .visualFallback || (allowingImages && prompt.imagesAvailable) {
             refreshCapabilities()
             guard allowingImages, prompt.imagesAvailable else { return }
             guard visualCapture == .available else {
@@ -668,9 +694,79 @@ final class SessionController: ObservableObject {
 
     /// Keep Local: nothing is sent and no consent is recorded.
     func declineConsent() {
-        guard consentPrompt != nil else { return }
+        guard let prompt = consentPrompt else { return }
         consentPrompt = nil
-        notice = "Kept local. Nothing was sent."
+        if prompt.modelFirst {
+            setModelFirst(false)
+            notice = "Nothing was sent. Local commands are on. Submit again to try locally."
+        } else {
+            notice = "Kept local. Nothing was sent."
+        }
+    }
+
+    // MARK: Window images for model goals
+
+    /// Whether every model step of this session asks for one fresh image of
+    /// the selected window: model interpretation is on and image consent was
+    /// granted (on the consent card or with ``setGoalImages(_:)``). Each
+    /// image is still captured for its own step, checked for privacy and
+    /// shown for approval before it is sent.
+    var goalImagesEnabled: Bool {
+        guard let command else { return false }
+        return modelFirst && command.remote.consentsToText && command.remote.consentsToImages
+    }
+
+    /// The window images opt-in can be changed now: model interpretation
+    /// with remote help allowed and a model verified for images. Turning it
+    /// off is always possible then (it cancels any image work); turning it
+    /// on also needs nothing in progress that the change would alter.
+    var canChangeGoalImages: Bool {
+        guard let command, let offer = command.remote.consentOffer, modelFirst, command.remote.consentsToText,
+              offer.imagesAvailable, !shutDown, !grantingConsent, !changingGoalImages else { return false }
+        if goalImagesEnabled { return true }
+        let state = command.status.state
+        return (state == .ready || state == .interrupted) && !command.hasQueuedAction && !isReturningFocus && consentPrompt == nil
+    }
+
+    /// The explicit, per-session opt-in (or opt-out) to window images for
+    /// model goals after remote help was allowed text-only. Turning it on
+    /// needs Screen Recording now; without it nothing changes and the panel
+    /// says why. Binds exactly the current offer (window, connection, model)
+    /// and keeps the text review choice. Turning it off withdraws image
+    /// consent at once: a capture in progress is cancelled and nothing it
+    /// took is used. Never captures or sends anything by itself.
+    func setGoalImages(_ enabled: Bool) async {
+        guard let command, enabled != goalImagesEnabled, canChangeGoalImages, let offer = command.remote.consentOffer else { return }
+        if enabled {
+            if let refusal = dependencies.privacy?.remoteRefusal {
+                notice = PayloadImageWithholding.privacy(refusal).message
+                return
+            }
+            refreshCapabilities()
+            guard readVisualCapture() == .available else {
+                notice = PayloadImageWithholding.screenRecordingRequired.goalImagesMessage
+                return
+            }
+        }
+        changingGoalImages = true
+        defer { changingGoalImages = false }
+        endInteraction()
+        do throws(ProviderFailure) {
+            try await command.grantConsent(offer, allowingImages: enabled, reviewingText: command.remote.reviewsText)
+        } catch {
+            guard enabled else {
+                // Fail closed: images must stop even if the narrower change failed.
+                await command.revokeConsent()
+                notice = "Window images couldn't be turned off on their own, so remote help was withdrawn for this session. Nothing more is sent."
+                return
+            }
+            notice = "Window images were not turned on: \(error.userMessage) Nothing was captured or sent."
+            return
+        }
+        guard !shutDown else { return }
+        notice = enabled
+            ? "Each model step now asks for a fresh image of this window. You approve every image before it is sent."
+            : "Window images are off. Model steps send text only."
     }
 
     /// Withdraws remote help for this session. Pending remote work is cancelled.
@@ -838,6 +934,10 @@ final class SessionController: ObservableObject {
             return
         }
         refreshAct()
+        if status.state == .ready {
+            // @Published delivers the new value before updating the property.
+            Task { [weak self] in self?.updateInterpretationDefault() }
+        }
     }
 
     /// The engine's answer to the request just submitted, as one whole
@@ -952,6 +1052,8 @@ final class SessionController: ObservableObject {
     private func imageWasWithheld(_ withheld: PayloadImageLedger.Withheld) {
         guard !shutDown, command?.status.generation == withheld.generation else { return }
         imageWithheld = withheld
+        // Image-enabled goals stop rather than silently switching to text.
+        if goalImagesEnabled { notice = withheld.reason.goalStepMessage }
     }
 
     private static let answers: Set<CommandEffect> = [
@@ -1056,9 +1158,18 @@ final class SessionController: ObservableObject {
         let signedIn = connection.map { !isSigningOut($0.id, connections: connections) && Self.isSignedIn($0, connections: connections) }
             ?? false
         await command.selectModel(connection, selection, signedIn: signedIn)
+        // Choose the default only between interactions. A previously granted
+        // local-first scope never expands to cover every request.
         if let prompt = consentPrompt, command.remote.selection?.binds(prompt.selection) != true || !command.remote.isAvailable {
             consentPrompt = nil
         }
+        updateInterpretationDefault()
+    }
+
+    private func updateInterpretationDefault() {
+        guard !interpretationChosen, canChangeInterpretation, let command,
+              modelFirst != command.remote.isAvailable else { return }
+        modelFirst = command.remote.isAvailable
     }
 
     /// Signed out from this session's view until the account summary seen at
@@ -1074,11 +1185,10 @@ final class SessionController: ObservableObject {
 
     /// API key and scripted connections hold a credential while they exist.
     /// A plan connection is usable when signed in with plan usage granted;
-    /// before settings have read the Keychain this is unknown, and the
-    /// provider reports a missing credential explicitly if it is absent.
+    /// an unchecked account cannot be offered for remote work.
     static func isSignedIn(_ connection: ProviderConnection, connections: ConnectionsController) -> Bool {
         guard connection.kind == .chatGPTPlan else { return true }
-        guard let summary = connections.planAccounts[connection.id] else { return true }
+        guard let summary = connections.planAccounts[connection.id] else { return false }
         return summary.isSignedIn && summary.planUsageEnabled
     }
 

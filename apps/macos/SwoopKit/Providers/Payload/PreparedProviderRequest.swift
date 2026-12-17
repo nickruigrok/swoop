@@ -112,6 +112,7 @@ public struct RequestPreview: Hashable, Sendable {
         byteCount = body.count
         imageByteCount = imageBytes
         var categories = [DataCategory(name: "Instruction", count: 1)]
+        if draft.previousExchange != nil { categories.append(.init(name: "Previous exchange", count: 1)) }
         if !draft.elements.isEmpty { categories.append(.init(name: "Element descriptions", count: draft.elements.count)) }
         if !draft.userTexts.isEmpty { categories.append(.init(name: "Text to insert", count: draft.userTexts.count)) }
         if !draft.priorOutcomes.isEmpty { categories.append(.init(name: "Earlier outcomes", count: draft.priorOutcomes.count)) }

@@ -136,6 +136,9 @@ final class FakeWindowAccessibility: CommandAccessibility, @unchecked Sendable {
     private var _geometryFailures: [AccessibilityFailure] = []
     private var _liveBounds: CGRect?
     private var _scopedBounds: [CGRect] = []
+    private var _confirmable = false
+    private var _fieldLabel = "Search"
+    func renameField(_ label: String) { lock.withLock { _fieldLabel = label } }
 
     init(gate: DispatchGate, targetProcessID: pid_t) {
         self.gate = gate
@@ -147,6 +150,15 @@ final class FakeWindowAccessibility: CommandAccessibility, @unchecked Sendable {
     var trusted: Bool {
         get { lock.withLock { _trusted } }
         set { lock.withLock { _trusted = newValue } }
+    }
+    /// The search field lists `AXConfirm`, holding `contents`; a submission
+    /// clears it, like a chat input.
+    func makeConfirmable(contents: String) {
+        lock.withLock {
+            _confirmable = true
+            _value = contents
+            _selection = UInt32(contents.utf8.count)
+        }
     }
     var scopeFailure: AccessibilityFailure? {
         get { lock.withLock { _scopeFailure } }
@@ -227,7 +239,7 @@ final class FakeWindowAccessibility: CommandAccessibility, @unchecked Sendable {
             _sequence += 1
             return .success(AccessibilitySnapshot(scopeID: 1, generation: generation, observationSequence: _sequence,
                                                   geometryRevision: geometry.revision, focus: _focus, incompleteness: [],
-                                                  elements: Self.elements))
+                                                  elements: currentElements))
         }
     }
 
@@ -235,7 +247,7 @@ final class FakeWindowAccessibility: CommandAccessibility, @unchecked Sendable {
                purpose: AccessibilityFactsPurpose) async -> Result<AccessibilityFacts, AccessibilityFailure> {
         lock.withLock {
             guard geometry.revision == _revision else { return .failure(.geometryChanged) }
-            guard let element = Self.elements.first(where: { $0.id == elementID }) else { return .failure(.unknownElement) }
+            guard let element = currentElements.first(where: { $0.id == elementID }) else { return .failure(.unknownElement) }
             _sequence += 1
             let editable = element.role.isEditable
             return .success(AccessibilityFacts(
@@ -246,7 +258,8 @@ final class FakeWindowAccessibility: CommandAccessibility, @unchecked Sendable {
                 selection: content.contains(.selection) && editable ? AccessibilityTextSelection(start: _selection, length: 0) : nil,
                 scroll: content.contains(.scroll) && element.role == .scrollArea
                     ? AccessibilityScrollFacts(position: _scroll, atStart: _scroll <= 0, atEnd: _scroll >= 1) : nil,
-                menuOpen: content.contains(.menuState) ? false : nil))
+                menuOpen: content.contains(.menuState) ? false : nil,
+                label: element.label))
         }
     }
 
@@ -275,14 +288,30 @@ final class FakeWindowAccessibility: CommandAccessibility, @unchecked Sendable {
                 _selection += UInt32(text.utf8.count)
             case .scroll(let direction):
                 _scroll = min(1, max(0, _scroll + (direction == .down ? 0.1 : -0.1)))
-            case .openMenu:
+            case .openMenu, .press:
                 break
+            case .confirmField:
+                _value = ""
+                _selection = 0
             }
             _performed.append(request.primitive)
             return report(.submitted(error: nil))
         }
         await afterPerform?()
         return result
+    }
+
+    /// Call with the lock held.
+    private var currentElements: [AccessibilityElement] {
+        guard _confirmable else { return Self.elements }
+        return Self.elements.map { element in
+            var element = element
+            if element.id == Self.search {
+                element.actions.insert(.confirm)
+                element.label = _fieldLabel
+            }
+            return element
+        }
     }
 
     static let elements: [AccessibilityElement] = [
@@ -457,21 +486,25 @@ final class SessionLatch: @unchecked Sendable {
     }
 }
 
-/// Forwards to a real assistant; `revokeConsent` can be held so a provider
+/// Forwards to a real assistant. Consent operations can be held so a provider
 /// generation change stays in flight while the test acts.
 final class GatedAssistant: CommandRemoteAssistant, @unchecked Sendable {
     private let base: any CommandRemoteAssistant
     private let lock = NSLock()
     private var holding = false
+    private var holdingGrants = false
     private var held: [CheckedContinuation<Void, Never>] = []
 
     init(_ base: any CommandRemoteAssistant) { self.base = base }
 
+    var isWaiting: Bool { lock.withLock { !held.isEmpty } }
+    func holdGrants() { lock.withLock { holdingGrants = true } }
     func holdRevocations() { lock.withLock { holding = true } }
 
     func release() {
         let waiting = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
             holding = false
+            holdingGrants = false
             defer { held = [] }
             return held
         }
@@ -484,17 +517,22 @@ final class GatedAssistant: CommandRemoteAssistant, @unchecked Sendable {
     }
     func grantConsent(targetToken: String, allowsImages: Bool, expectedSelection: ModelSelection,
                       expectedGeneration: ProviderGeneration) async throws(ProviderFailure) {
+        await waitIfHeld(granting: true)
         try await base.grantConsent(targetToken: targetToken, allowsImages: allowsImages, expectedSelection: expectedSelection,
                                     expectedGeneration: expectedGeneration)
     }
-    func revokeConsent() async {
+    private func waitIfHeld(granting: Bool) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let wait = lock.withLock { () -> Bool in
-                if holding { held.append(continuation) }
-                return holding
+                let shouldWait = granting ? holdingGrants : holding
+                if shouldWait { held.append(continuation) }
+                return shouldWait
             }
             if !wait { continuation.resume() }
         }
+    }
+    func revokeConsent() async {
+        await waitIfHeld(granting: false)
         await base.revokeConsent()
     }
     func cancelActiveWork() async -> ProviderGeneration { await base.cancelActiveWork() }

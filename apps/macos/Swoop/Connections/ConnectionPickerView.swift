@@ -19,6 +19,10 @@ struct ConnectionPickerView: View {
         // Keep observing while the saved connections are still loading.
         if !controller.selectableConnections.isEmpty {
             picker
+        } else if controller.configuration.remoteProvidersEnabled, let openSettings = controller.onOpenSettings {
+            Button("Connect a model for natural language", systemImage: "plus.circle", action: openSettings)
+                .buttonStyle(.link)
+                .font(.callout)
         }
     }
 
@@ -69,7 +73,9 @@ struct ConnectionPickerView: View {
             Task {
                 switch choice {
                 case .local: await controller.clearSelection()
-                case .model(let connection, let model): await controller.select(connection, model: model)
+                case .model(let connection, let model):
+                    await controller.select(connection, model: model)
+                    await controller.refreshSelectedPlan()
                 }
             }
         }
@@ -80,7 +86,15 @@ struct ConnectionPickerView: View {
                                           controller.capabilities(connection, model: model))
     }
 
-    private var isReady: Bool { controller.activeSelection?.capabilities.structuredProposals.isVerified == true }
+    private var hasAccess: Bool {
+        guard let connection = controller.activeConnection, connection.kind == .chatGPTPlan else { return true }
+        let account = controller.planAccounts[connection.id]
+        return account?.isSignedIn == true && account?.planUsageEnabled == true
+    }
+
+    private var isReady: Bool {
+        hasAccess && controller.activeSelection?.capabilities.structuredProposals.isVerified == true
+    }
 
     private var statusSymbol: String {
         guard controller.activeSelection != nil else { return "desktopcomputer" }
@@ -95,6 +109,9 @@ struct ConnectionPickerView: View {
     private var caption: String? {
         guard let selection = controller.activeSelection, let connection = controller.activeConnection else {
             return controller.connections.isEmpty ? nil : "Remote help is off. Guide works on this Mac and nothing leaves it."
+        }
+        if !hasAccess {
+            return "Check ChatGPT sign-in and plan access in Settings. Local commands are still available."
         }
         if case .unsupported = selection.capabilities.structuredProposals {
             return "This model did not pass the proposal test, so remote help is off. Guide keeps working on this Mac. Choose another model or test another output format in settings."

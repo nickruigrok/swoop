@@ -23,6 +23,11 @@ public enum AccessibilityRole: UInt32, Sendable, Hashable, CaseIterable {
     public var isEditable: Bool {
         self == .textField || self == .searchField || self == .textArea
     }
+
+    /// A single-line field: the only roles ever submitted with `AXConfirm`.
+    public var isSingleLineField: Bool {
+        self == .textField || self == .searchField
+    }
 }
 
 /// Native operations an element exposes through Accessibility.
@@ -34,6 +39,10 @@ public struct AccessibilityActions: OptionSet, Sendable, Hashable {
     public static let scroll = Self(rawValue: 2)
     public static let openMenu = Self(rawValue: 4)
     public static let insertText = Self(rawValue: 8)
+    /// `AXPress` on a plain button (`AXButton`). Never a pointer event.
+    public static let press = Self(rawValue: 16)
+    /// A non-secure single-line field that explicitly lists `AXConfirm`.
+    public static let confirm = Self(rawValue: 32)
 }
 
 /// A scroll direction. Raw values match the core's `Direction` tags.
@@ -192,6 +201,8 @@ public struct AccessibilityFactsContent: OptionSet, Sendable, Hashable {
         case .scroll: .scroll
         case .openMenu: .menuState
         case .insertText: [.value, .selection]
+        case .press: []
+        case .confirmField: .value
         }
     }
 }
@@ -219,6 +230,10 @@ public struct AccessibilityFacts: Sendable, Equatable {
     public var selection: AccessibilityTextSelection?
     public var scroll: AccessibilityScrollFacts?
     public var menuOpen: Bool?
+    /// The element's approved accessible label, read with every facts read
+    /// (never for a secure field). A press re-checks it against the label
+    /// the user approved; it is not a field value.
+    public var label: String? = nil
 }
 
 /// The selected window's geometry as the caller currently believes it.
@@ -311,7 +326,7 @@ extension AccessibilityFacts: CustomStringConvertible, CustomDebugStringConverti
             + "role: \(role), actions: \(actions.rawValue), enabled: \(isEnabled), visible: \(isVisible), secure: \(isSecure), "
             + "blocked: \(isBlocked), applicationFocused: \(isApplicationFocused), bounds: \(bounds), value: \(redacted(value)), "
             + "selection: \(selection == nil ? "nil" : "<redacted>"), scroll: \(scroll.map { "\($0.position)" } ?? "nil"), "
-            + "menuOpen: \(menuOpen.map { "\($0)" } ?? "nil"))"
+            + "menuOpen: \(menuOpen.map { "\($0)" } ?? "nil"), label: \(redacted(label)))"
     }
 
     public var debugDescription: String { description }

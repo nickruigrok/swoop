@@ -48,20 +48,30 @@ enum ResponsesRequestBuilder {
     /// clearly delimited data rather than free-form prose.
     static func contextText(for draft: ProviderRequestDraft) throws(ProviderFailure) -> String {
         let elements: [[String: Any]] = draft.elements.map { element in
-            [
+            var item: [String: Any] = [
                 "id": element.id,
                 "role": element.role,
                 "label": element.label.map { $0 as Any } ?? NSNull(),
                 "actions": element.actions.map(\.rawValue).sorted(),
             ]
+            if let bounds = element.windowBounds {
+                item["window_bounds"] = [bounds.minX, bounds.minY, bounds.width, bounds.height]
+            }
+            if let focused = element.focused { item["focused"] = focused }
+            return item
         }
-        let context: [String: Any] = [
+        var context: [String: Any] = [
             "request": draft.instruction,
             "elements": elements,
             "user_texts": draft.userTexts.map { ["id": $0.id, "text": $0.text] },
             "prior_outcomes": draft.priorOutcomes,
             "image": draft.image.map { ["width": $0.pixelWidth, "height": $0.pixelHeight] as Any } ?? NSNull(),
         ]
+        if let mode = draft.mode { context["mode"] = mode == .guide ? "guide" : "act" }
+        if draft.partialElements { context["partial_elements"] = true }
+        if let exchange = draft.previousExchange {
+            context["previous_exchange"] = ["request": exchange.request, "response": exchange.response]
+        }
         guard let text = String(data: try serialize(context), encoding: .utf8) else { throw .invalidRequest(.payload) }
         return text
     }

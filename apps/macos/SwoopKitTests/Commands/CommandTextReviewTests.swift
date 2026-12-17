@@ -273,11 +273,58 @@ struct CommandTextReviewTests {
         await h.session.settle()
         #expect(await provider.receivedBodies.isEmpty)
     }
+
+    @Test("Model goals ask for a fresh window image per request only with image consent, and each image waits for approval")
+    func goalImagesFollowImageConsent() async throws {
+        let source = SolidImageSource()
+        let (h, assistant, provider) = try await harness(images: true, imageSource: source)
+        let offer = try #require(h.session.remote.consentOffer)
+        try await h.session.grantConsent(offer, allowingImages: false, reviewingText: false)
+
+        // Text-only consent: a goal over a complete window never captures.
+        h.session.submit("where is the gear", modelFirst: true)
+        await h.session.settle()
+        #expect(source.requests == 0)
+        #expect(h.session.approval == nil)
+        #expect(await provider.receivedBodies.count == 1)
+
+        // The explicit opt-in: every goal asks for its own new image.
+        let upgrade = try #require(h.session.remote.consentOffer)
+        try await h.session.grantConsent(upgrade, allowingImages: true, reviewingText: false)
+        #expect(h.session.remote.consentsToImages)
+        for attempt in 1...2 {
+            h.session.submit("where is the gear", modelFirst: true)
+            await h.session.settle()
+            let approval = try #require(h.session.approval)
+            #expect(approval.kind == .payload)
+            #expect(approval.image != nil)
+            #expect(source.requests == attempt)
+            h.session.reject(approval)
+            await h.session.settle()
+        }
+        // The same text without model interpretation stays text-only.
+        await h.submit("where is the gear")
+        #expect(source.requests == 2)
+        #expect(assistant.calls("submit").count == 2, "only the two text-only sends")
+        #expect(await provider.receivedBodies.count == 2)
+    }
+
+    @Test("The model is told a region is for unlabeled areas and is only ever shown")
+    func regionInstructions() {
+        #expect(ProposalSchema.instructions.contains("unlabeled icon or area"))
+        #expect(ProposalSchema.instructions.contains("never clicked"))
+    }
 }
 
 /// One solid PNG covering the whole window at the requested geometry.
-private struct SolidImageSource: CommandImageSource {
+/// Counts the images it was asked for.
+private final class SolidImageSource: CommandImageSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _requests = 0
+    var requests: Int { lock.withLock { _requests } }
+
     func payloadImage(geometry: AccessibilityGeometry, generation: UInt64) async -> CommandPayloadImage? {
+        lock.withLock { _requests += 1 }
         guard let png = ModelVerification.solidPNG(red: 0, green: 1, blue: 0, size: 8) else { return nil }
         return CommandPayloadImage(image: ApprovedImage(data: png, format: .png, pixelWidth: 8, pixelHeight: 8),
                                    geometryRevision: geometry.revision)

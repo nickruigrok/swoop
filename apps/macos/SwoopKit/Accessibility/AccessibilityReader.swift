@@ -189,12 +189,25 @@ struct AccessibilityReader<Backend: AccessibilityBackend> {
         var scrollBar: Node?
         if try settable(AXName.focused, of: node) { actions.insert(.focus) }
         if role.isEditable, !secure, try settable(AXName.selectedText, of: node) { actions.insert(.insertText) }
+        var names: [String]?
+        // Submitting is offered only where the field itself lists the
+        // operation: never inferred from the role, never a key event.
+        if role.isSingleLineField, !secure, try actionNames(of: node).contains(AXName.confirmAction) { actions.insert(.confirm) }
         if role == .menuButton {
-            if try actionNames(of: node).contains(AXName.showMenuAction) {
+            let read = try actionNames(of: node)
+            names = read
+            if read.contains(AXName.showMenuAction) {
                 actions.insert(.openMenu)
             } else {
                 role = .button
             }
+        }
+        // Press is offered only for a real `AXButton` exposing `AXPress`: a
+        // pop-up or menu button that merely reads as a button never is.
+        if role == .button, !secure, axRole == AXName.buttonRole {
+            let pressNames: [String]
+            if let names { pressNames = names } else { pressNames = try actionNames(of: node) }
+            if pressNames.contains(AXName.pressAction) { actions.insert(.press) }
         }
         if role == .scrollArea, let bar = try verticalScrollBar(of: node, processID: processID) {
             scrollBar = bar

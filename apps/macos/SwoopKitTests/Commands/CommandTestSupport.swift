@@ -316,7 +316,12 @@ final class DraftAnsweringAssistant: CommandRemoteAssistant, @unchecked Sendable
     private var _drafts: [ProviderRequestDraft] = []
     private var _approvals: [PreviewApproval?] = []
 
-    init(answer: @escaping @Sendable (ProviderRequestDraft) -> String) { self.answer = answer }
+    private let afterImageWithdrawal: Latch?
+
+    init(afterImageWithdrawal: Latch? = nil, answer: @escaping @Sendable (ProviderRequestDraft) -> String) {
+        self.afterImageWithdrawal = afterImageWithdrawal
+        self.answer = answer
+    }
 
     /// Drafts actually submitted, in order.
     var drafts: [ProviderRequestDraft] { lock.withLock { _drafts } }
@@ -330,6 +335,7 @@ final class DraftAnsweringAssistant: CommandRemoteAssistant, @unchecked Sendable
                       expectedGeneration: ProviderGeneration) async throws(ProviderFailure) {
         try await coordinator.grantConsent(targetToken: targetToken, allowsImages: allowsImages,
                                            expectedSelection: expectedSelection, expectedGeneration: expectedGeneration)
+        if !allowsImages { await afterImageWithdrawal?.wait() }
     }
     func revokeConsent() async { await coordinator.revokeConsent() }
     func cancelActiveWork() async -> ProviderGeneration { await coordinator.cancelActiveWork() }

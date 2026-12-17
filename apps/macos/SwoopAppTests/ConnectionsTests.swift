@@ -381,6 +381,22 @@ struct ConnectionLocalOnlyTests {
 @MainActor
 @Suite("Connections: invalidation scope")
 struct ConnectionInvalidationTests {
+    @Test func sessionChecksOnlyTheSelectedPlanWithoutSending() async throws {
+        let stored = StoredState()
+        let other = stored.addSignedInPlan()
+        let selected = stored.addSignedInPlan(select: gptModel)
+        let harness = Harness(stored: stored)
+        let connections = harness.connections
+        await connections.start()
+        let connection = try #require(connections.activeConnection)
+        #expect(!SessionController.isSignedIn(connection, connections: connections))
+        await connections.refreshSelectedPlan()
+        #expect(connections.planAccounts[other] == nil)
+        #expect(connections.planAccounts[selected]?.isSignedIn == true)
+        #expect(SessionController.isSignedIn(connection, connections: connections))
+        #expect(harness.transport.requests == 0)
+    }
+
     @Test func signingOutOfTheActivePlanAnnouncesAtOnceAndOnlyOnce() async throws {
         let stored = StoredState()
         let plan = stored.addSignedInPlan(select: gptModel)
@@ -563,6 +579,23 @@ struct ConnectionStoredResultTests {
             Issue.record("accepted a malformed key"); return
         }
         #expect(harness.connections.capabilities(id, model: gptModel).structuredProposals.isVerified)
+        #expect(harness.invalidations.isEmpty)
+    }
+
+    @Test func testingAnotherModelKeepsTheCurrentSelectionAndConsent() async throws {
+        let stored = StoredState()
+        let id = stored.addAPIKey(models: [gptModel], select: true)
+        let harness = Harness(stored: stored)
+        harness.transport.answer("/responses", status: 404, body: #"{"error":{"code":"model_not_found"}}"#)
+        await harness.connections.start()
+        try await harness.coordinator.grantConsent(targetToken: "session-1/window-7", allowsImages: false)
+        let before = await harness.coordinator.state
+        await harness.connections.verify(id, model: gptOther, includeImage: false)
+        let after = await harness.coordinator.state
+        #expect(harness.connections.capabilities(id, model: gptOther).structuredProposals == .unsupported)
+        #expect(harness.connections.activeSelection?.modelID == gptModel)
+        #expect(after.generation == before.generation)
+        #expect(after.consent == before.consent)
         #expect(harness.invalidations.isEmpty)
     }
 

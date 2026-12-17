@@ -102,6 +102,7 @@ final class TargetHighlightOverlay {
         }
         let frame = ScreenCoordinates.appKitRect(fromGlobal: highlight.windowFrame, primaryDisplayHeight: primaryHeight)
         window.setFrame(frame, display: false)
+        view.caption = HighlightCaption.title(for: highlight)
         view.target = highlight.bounds
         view.isEstimate = highlight.isVisualEstimate || highlight.isTentative
         window.orderFrontRegardless()
@@ -115,6 +116,7 @@ final class TargetHighlightOverlay {
 
 /// Draws one outline in window-local points (flipped, top-left origin).
 final class TargetHighlightView: NSView {
+    var caption = ""
     var target: CGRect = .zero {
         didSet { needsDisplay = true }
     }
@@ -134,5 +136,15 @@ final class TargetHighlightView: NSView {
         outline.fill()
         NSColor.controlAccentColor.setStroke()
         outline.stroke()
+
+        let text = NSAttributedString(string: caption, attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ])
+        let size = CGSize(width: ceil(text.size().width) + 20, height: ceil(text.size().height) + 10)
+        guard let frame = HighlightCaption.frame(for: target, in: bounds, size: size) else { return }
+        NSColor.black.withAlphaComponent(0.9).setFill()
+        NSBezierPath(roundedRect: frame, xRadius: 7, yRadius: 7).fill()
+        text.draw(at: CGPoint(x: frame.minX + 10, y: frame.minY + 5))
     }
 }

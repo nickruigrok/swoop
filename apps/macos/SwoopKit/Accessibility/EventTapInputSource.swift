@@ -19,8 +19,8 @@ import os
 ///   Events whose target is still 0 remain unknown and fail closed.
 /// * Reports no key codes, characters or pointer positions. A key event's
 ///   code and modifier flags are read on the observer's thread only to tell a
-///   modifier release from a press and to ask the optional ``KeyFilter``
-///   about a key-down; only the two yes/no answers travel on. Each event
+///   modifier release from a press, detect a double Escape, and ask the
+///   optional ``KeyFilter`` about a key-down. Only decisions travel on. Each event
 ///   carries its own timestamp (converted to uptime nanoseconds) so takeover
 ///   latency is measured from the event, not from when the tap saw it.
 /// * If macOS disables the tap (timeout or user input), reliability is lost
@@ -36,11 +36,14 @@ public final class EventTapInputSource: InputEventSource {
 
     private let liveInputAllowed: Bool
     private let keyFilter: KeyFilter?
+    private let onDoubleEscape: (@Sendable () -> Void)?
     private let runner = OSAllocatedUnfairLock<EventTapRunner?>(uncheckedState: nil)
 
-    public init(environment: [String: String] = ProcessInfo.processInfo.environment, keyFilter: KeyFilter? = nil) {
+    public init(environment: [String: String] = ProcessInfo.processInfo.environment,
+                onDoubleEscape: (@Sendable () -> Void)? = nil, keyFilter: KeyFilter? = nil) {
         liveInputAllowed = !Self.isUnitTestProcess(environment: environment) || environment["SWOOP_ALLOW_LIVE_INPUT"] == "1"
         self.keyFilter = keyFilter
+        self.onDoubleEscape = onDoubleEscape
     }
 
     deinit { stop() }
@@ -53,7 +56,7 @@ public final class EventTapInputSource: InputEventSource {
     public func start(_ handlers: InputEventHandlers) -> Bool {
         guard status() == .available else { return false }
         stop()
-        let tap = EventTapRunner(handlers: handlers, keyFilter: keyFilter)
+        let tap = EventTapRunner(handlers: handlers, keyFilter: keyFilter, onDoubleEscape: onDoubleEscape)
         guard tap.start() else { return false }
         runner.withLockUnchecked { $0 = tap }
         return true
@@ -140,12 +143,16 @@ private final class EventTapRunner: @unchecked Sendable {
 
     private let handlers: InputEventHandlers
     private let keyFilter: EventTapInputSource.KeyFilter?
+    private let onDoubleEscape: (@Sendable () -> Void)?
+    // Accessed only by the event tap thread, scoped to this monitor start.
+    private var stopGesture = DoubleEscapeGesture()
     // CF objects are only stored and read under this lock.
     private let shared = OSAllocatedUnfairLock<Shared>(uncheckedState: Shared())
 
-    init(handlers: InputEventHandlers, keyFilter: EventTapInputSource.KeyFilter?) {
+    init(handlers: InputEventHandlers, keyFilter: EventTapInputSource.KeyFilter?, onDoubleEscape: (@Sendable () -> Void)?) {
         self.handlers = handlers
         self.keyFilter = keyFilter
+        self.onDoubleEscape = onDoubleEscape
     }
 
     private static let eventMask: CGEventMask = {
@@ -232,6 +239,11 @@ private final class EventTapRunner: @unchecked Sendable {
         let key = kind == .key
             ? EventTapInputSource.keyFacts(type, keyCode: event.getIntegerValueField(.keyboardEventKeycode), flags: event.flags, filter: keyFilter)
             : (isRelease: pointerRelease, matchesKeyFilter: false)
+        if let onDoubleEscape, type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+            let escape = event.getIntegerValueField(.keyboardEventKeycode) == 53
+                && event.flags.intersection([.maskShift, .maskControl, .maskAlternate, .maskCommand]).isEmpty
+            if stopGesture.press(isEscape: escape, at: now) { onDoubleEscape() }
+        }
         handlers.event(RawInputEvent(
             kind: kind,
             isRelease: key.isRelease,
@@ -284,4 +296,22 @@ private func eventTapCallback(proxy: CGEventTapProxy, type: CGEventType, event: 
         Unmanaged<EventTapRunner>.fromOpaque(userInfo).takeUnretainedValue().handle(type, event)
     }
     return Unmanaged.passUnretained(event)
+}
+
+/// Two consecutive, unmodified presses. Retain only the first press time.
+struct DoubleEscapeGesture {
+    private var firstPress: UInt64?
+
+    mutating func press(isEscape: Bool, at now: UInt64) -> Bool {
+        guard isEscape else {
+            firstPress = nil
+            return false
+        }
+        if let firstPress, now >= firstPress, now - firstPress <= 500_000_000 {
+            self.firstPress = nil
+            return true
+        }
+        firstPress = now
+        return false
+    }
 }

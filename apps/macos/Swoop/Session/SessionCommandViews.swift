@@ -51,6 +51,12 @@ struct SessionModeView: View {
                 .disabled(!controller.canChangeInterpretation)
                 .font(.caption)
                 if command.remote.consentsToText {
+                    if command.hasFollowUpContext {
+                        HStack {
+                            Text("Next request includes the last text exchange.").font(.caption2)
+                            Button("New Topic") { command.forgetExchange() }.controlSize(.small)
+                        }
+                    }
                     Text("Withdraw remote help to change this setting.")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
@@ -77,7 +83,7 @@ struct SessionModeView: View {
 
     private var caption: String {
         if command.status.mode == .act {
-            return "Act: Swoop may focus, scroll and open menus here. Typing always asks first. Move the mouse or press a key to take over at any time."
+            return "Act: Swoop may focus, scroll and open menus here. Typing, submitting a field and pressing a button require approval. Move the mouse or type to take over. Press Escape twice to stop."
         }
         if controller.act.isAvailable {
             return "Guide points and explains. Switch to Act to let Swoop do supported steps."
@@ -126,6 +132,11 @@ struct CommandStatusView: View {
                     .lineLimit(2)
                     .accessibilityLabel("Last request: \(request)")
             }
+            if command.status.verifiedSteps > 0 {
+                let count = command.status.verifiedSteps
+                Label(count == 1 ? "1 step verified" : "\(count) steps verified", systemImage: "checkmark.circle")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if !message.isEmpty {
                 Label(message, systemImage: symbol)
                     .font(.callout)
@@ -159,7 +170,8 @@ struct CommandStatusView: View {
             }
             if let explanation = command.status.modelExplanation, !explanation.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Assistant's note (unverified)").font(.caption.bold())
+                    Text(command.status.reason == .modelClarify ? "Reply with more detail" : "Assistant's note (unverified)")
+                        .font(.caption.bold())
                     Text(explanation).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -241,7 +253,11 @@ struct CommandStatusView: View {
     }
 
     static func describe(_ highlight: CommandHighlight) -> String {
-        var parts = ["Highlighted: \(name(label: highlight.label, role: highlight.role))"]
+        // A region located in the window image need not be any control
+        // Accessibility knows (an unlabeled icon, a canvas, a custom view).
+        let subject = highlight.isVisualEstimate && highlight.elementID == 0
+            ? "an area of the window" : name(label: highlight.label, role: highlight.role)
+        var parts = ["Highlighted: \(subject)"]
         if let direction = highlight.direction { parts.append("scroll \(direction == .up ? "up" : "down")") }
         if highlight.isTentative { parts.append("visible match, other matches may exist") }
         if highlight.isVisualEstimate { parts.append("approximate, from the window image") }
@@ -263,14 +279,18 @@ struct ActionApprovalCard: View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
                 Label(title, systemImage: "checkmark.shield").font(.headline)
+                if case .action(let action, _) = approval.kind, action != .press {
+                    Text(CommandStatusView.name(label: approval.label, role: approval.role))
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                }
                 if let text = approval.text {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Exact text").font(.caption.bold())
+                        Text(isConfirm ? "Contents to submit" : "Exact text").font(.caption.bold())
                         Text(text)
                             .font(.body.monospaced())
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityLabel("Text to type: \(text)")
+                            .accessibilityLabel(isConfirm ? "Contents to submit: \(text)" : "Text to type: \(text)")
                     }
                 }
                 Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -293,18 +313,37 @@ struct ActionApprovalCard: View {
         case .focus: return "Focus this control?"
         case .scroll: return direction == .up ? "Scroll up once?" : "Scroll down once?"
         case .openMenu: return "Open this menu?"
+        case .press: return "Press \(CommandStatusView.name(label: approval.label, role: approval.role))?"
+        case .confirmField: return "Submit this field?"
         }
+    }
+
+    private var isConfirm: Bool {
+        if case .action(.confirmField, _) = approval.kind { return true }
+        return false
     }
 
     private var approveTitle: String {
         if case .action(.insertText, _) = approval.kind { return "Type It" }
+        if case .action(.press, _) = approval.kind { return "Press It" }
+        if isConfirm { return "Submit Once" }
         return "Do It"
     }
 
     private var detail: String {
         var parts: [String] = []
         if approval.isModelProposed { parts.append("Suggested by the assistant. Check it before approving.") }
-        parts.append("Swoop switches back to \(controller.target.applicationName), does this once and checks the result. Moving the mouse or typing afterwards stops it.")
+        if isConfirm {
+            parts.append("This submits the field as if you pressed Return in it: \(controller.target.applicationName) decides what happens, "
+                + "such as sending a message, running a search or saving, and Swoop can't undo it. "
+                + "If the contents change before it happens, nothing is submitted.")
+        }
+        if case .action(.press, _) = approval.kind {
+            parts.append("Swoop switches back to \(controller.target.applicationName) and presses this button once. "
+                + "What it does is up to the app, so Swoop can't check the result: look at the window afterwards. Moving the mouse or typing stops it.")
+        } else {
+            parts.append("Swoop switches back to \(controller.target.applicationName), does this once and checks the result. Moving the mouse or typing afterwards stops it.")
+        }
         return parts.joined(separator: " ")
     }
 }
@@ -520,29 +559,35 @@ struct SessionConsentCard: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("What leaves this Mac").font(.caption.bold())
                     if prompt.modelFirst {
-                        Text("This includes commands Swoop could handle locally. A task may need several model requests. You approve each text insertion separately.")
+                        Text("This includes local commands. Each task can make up to nine requests. For follow-ups, the next task includes your last text request and the model’s reply. Choose New Topic to omit them. You approve each action separately.")
                             .font(.caption).fixedSize(horizontal: false, vertical: true)
                     }
                     Text("• Your instruction, exactly: “\(prompt.request)”").font(.caption)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("• Role, label and allowed actions of up to 64 controls in this window. The text never includes field values, passwords or the window title.")
+                    Text("• Role, label and allowed actions of up to 64 controls in this window. Model interpretation also includes their positions and focus. The text never includes field values, passwords or the window title.")
                         .font(.caption).fixedSize(horizontal: false, vertical: true)
                     if visual || allowImages {
                         Text("• At most one image of this window per request, only after you approve that exact image. \(WindowImageText.shows) Swoop never captures while a password field is showing or being typed in.")
                             .font(.caption).fixedSize(horizontal: false, vertical: true)
                     }
+                    if prompt.modelFirst, allowImages {
+                        Text("• \(WindowImageText.goalSteps)")
+                            .font(.caption).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 if visual {
-                    if !captureReady { screenRecordingGuidance }
+                    if !captureReady { ScreenRecordingGuidance(permissions: permissions, refresh: refresh) }
                 } else {
                     Toggle(isOn: $allowImages) {
-                        Text("Also allow window images this session")
+                        Text(prompt.modelFirst ? WindowImageText.goalToggle : "Also allow window images this session")
                     }
                     .disabled(!prompt.imagesAvailable)
                     .font(.caption)
                     if !prompt.imagesAvailable {
                         Text("This model isn't verified for images, so requests stay text-only.")
                             .font(.caption2).foregroundStyle(.secondary)
+                    } else if allowImages, !captureReady {
+                        ScreenRecordingGuidance(permissions: permissions, refresh: refresh)
                     }
                 }
                 Toggle(isOn: $reviewText) {
@@ -567,6 +612,7 @@ struct SessionConsentCard: View {
                         Button(reviewText ? "Allow and Review" : "Allow and Send") {
                             Task { await controller.allowRemoteAndSend(prompt, allowingImages: allowImages, reviewingText: reviewText) }
                         }
+                        .disabled(allowImages && !captureReady)
                     }
                 }
             }
@@ -587,9 +633,21 @@ struct SessionConsentCard: View {
         return "Permission lasts until this session ends or you change window, connection or model. \(text) \(image) \(ConnectionPresentation.sendTerms(for: prompt.connection.billingSource))"
     }
 
+    private func row(_ label: String, _ value: String) -> some View {
+        GridRow {
+            Text(label).foregroundStyle(.secondary)
+            Text(value).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct ScreenRecordingGuidance: View {
+    let permissions: SessionPermissionActions
+    let refresh: () -> Void
+
     /// Visual help needs Screen Recording. Asked only from this explicit
     /// button; after one request the privacy pane is opened instead.
-    private var screenRecordingGuidance: some View {
+    var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Label("Screen Recording is off for Swoop, so it can't take the image. Allow it, then check again. macOS may ask you to reopen Swoop first.",
                   systemImage: "exclamationmark.triangle")
@@ -607,13 +665,6 @@ struct SessionConsentCard: View {
             .controlSize(.small)
         }
     }
-
-    private func row(_ label: String, _ value: String) -> some View {
-        GridRow {
-            Text(label).foregroundStyle(.secondary)
-            Text(value).fixedSize(horizontal: false, vertical: true)
-        }
-    }
 }
 
 /// What a window image can reveal. Text payloads leave out the window title
@@ -625,6 +676,11 @@ enum WindowImageText {
     static func nameNote(withImage: Bool) -> String {
         withImage ? " (not sent as text, but an image shows it)" : " (name stays on this Mac)"
     }
+
+    /// The explicit opt-in to window images for model goals.
+    static let goalToggle = "Include a fresh image of this window with each model step"
+
+    static let goalSteps = "With model interpretation, every step asks for a new image of this window as it is then, so the model can point at unlabeled icons and areas. Pointing is shown as an outline only; Swoop never clicks at a position from an image."
 }
 
 /// Remote help state for this session: the permission currently granted and
@@ -632,6 +688,9 @@ enum WindowImageText {
 struct RemoteSessionView: View {
     @ObservedObject var controller: SessionController
     @ObservedObject var command: CommandSession
+
+    let permissions: SessionPermissionActions
+    let refresh: () -> Void
 
     var body: some View {
         if command.remote.consentsToText {
@@ -641,6 +700,18 @@ struct RemoteSessionView: View {
                 Spacer()
                 Button("Withdraw") { Task { await controller.revokeConsent() } }
                     .controlSize(.small)
+            }
+            if controller.modelFirst, command.remote.selection?.capabilities.imageInput.isVerified == true {
+                Toggle(WindowImageText.goalToggle, isOn: Binding(
+                    get: { controller.goalImagesEnabled },
+                    set: { enabled in Task { await controller.setGoalImages(enabled) } }
+                ))
+                .font(.caption)
+                .disabled(!controller.canChangeGoalImages)
+                .accessibilityHint("Each image is captured fresh for its step and shown for your approval before it is sent.")
+                if controller.visualCapture != .available {
+                    ScreenRecordingGuidance(permissions: permissions, refresh: refresh)
+                }
             }
         }
         if let timing = command.remote.lastTiming {

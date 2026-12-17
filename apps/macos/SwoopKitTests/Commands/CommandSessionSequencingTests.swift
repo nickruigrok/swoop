@@ -615,6 +615,41 @@ struct CommandSessionSequencingTests {
         #expect(r.session.approval == nil)
     }
 
+    @Test("Withdrawing images disarms the dispatch gate before the provider returns")
+    func imageOptOutDisarmsDispatch() async throws {
+        let paused = Latch()
+        let assistant = DraftAnsweringAssistant(afterImageWithdrawal: paused) { draft in
+            ScriptedRemote.proposal("press", element: DraftAnsweringAssistant.id(of: "Save", in: draft))
+        }
+        let r = try Rig(assistant: assistant, imageSource: ReadyImageSource())
+        await r.start(images: true)
+        r.session.setMode(.act)
+        await r.select(images: true)
+        try await r.grant(images: true)
+        r.session.submit("Press Save", modelFirst: true)
+        await r.session.settle()
+        let preview = try #require(r.session.approval)
+        #expect(preview.image != nil)
+        r.session.approve(preview)
+        await r.session.settle()
+        let action = try #require(r.session.approval)
+        let held = Latch()
+        r.accessibility.beforePerform = { await held.wait() }
+        r.session.approve(action)
+        defer { held.release() }
+        try #require(await eventually { held.reached })
+        defer { paused.release() }
+        let downgrade = Task { try await r.grant(images: false) }
+        try #require(await eventually { paused.reached })
+        #expect(!r.session.remote.consentsToImages)
+        held.release()
+        try #require(await eventually { r.session.status.state != .executing })
+        paused.release()
+        try await downgrade.value
+        await r.session.settle()
+        #expect(r.scene.backend.mutations.isEmpty)
+    }
+
     // MARK: Transient geometry failures
 
     @Test("A transient geometry failure is retried; work after it uses the new geometry", arguments: [

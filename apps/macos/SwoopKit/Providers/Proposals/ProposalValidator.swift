@@ -66,6 +66,11 @@ public enum ProposalValidator {
             let id = try present(elementID)
             try requireElement(id, offering: .openMenu, in: draft)
             action = .openMenu(elementID: id)
+        case "press":
+            try unused.require(direction: true, region: true, textReference: true)
+            let id = try present(elementID)
+            try requireElement(id, offering: .press, in: draft)
+            action = .press(elementID: id)
         case "insertUserText":
             try unused.require(direction: true, region: true)
             let id = try present(elementID)
@@ -79,6 +84,11 @@ public enum ProposalValidator {
                 }
                 action = .insertUserText(elementID: id, textReference: reference)
             }
+        case "confirmField":
+            try unused.require(direction: true, region: true, textReference: true)
+            let id = try present(elementID)
+            try requireElement(id, offering: .confirmField, in: draft)
+            action = .confirmField(elementID: id)
         case "clarify":
             try unused.require(elementID: true, direction: true, region: true, textReference: true)
             guard !message.isEmpty else { throw .invalidResponse(.missingField) }

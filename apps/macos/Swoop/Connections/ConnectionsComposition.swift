@@ -26,7 +26,7 @@ enum ConnectionsComposition {
                                transport: any ProviderHTTPTransport = URLSessionProviderTransport()) -> ConnectionsController {
         let scripted = offersScriptedProvider && buildAllowsScriptedProvider
         let accounts = ProviderAccounts(preferences: preferences, secrets: secrets, transport: transport,
-                                        scripted: scripted ? ScriptedProvider.offlineDemo() : nil)
+                                        scripted: scripted ? ScriptedProvider.offlineDemo() : nil, requestDeadline: .seconds(30))
         return ConnectionsController(accounts: accounts, configuration: .init(
             remoteProvidersEnabled: true, offersScriptedProvider: scripted))
     }

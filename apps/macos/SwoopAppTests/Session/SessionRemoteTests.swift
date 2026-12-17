@@ -21,7 +21,7 @@ struct SessionRemoteTests {
         await remote.ready()
         let h = SessionHarness(connections: remote.connections)
         #expect(await h.start())
-        h.controller.setModelFirst(true)
+        #expect(h.controller.modelFirst)
         await h.submit(request)
         let prompt = try #require(h.controller.consentPrompt)
         #expect(prompt.modelFirst)
@@ -80,8 +80,67 @@ struct SessionRemoteTests {
         #expect(h.accessibility.snapshots > beforeInsert)
         #expect(h.accessibility.performed == [.focus, .insertText("Lake Michigan")])
         #expect(h.command.status.reason == .modelDone)
+        #expect(h.command.status.verifiedSteps == 2)
         #expect(await remote.bodies.count == 3)
         #expect(remote.transport.requests == 0)
+    }
+
+    @Test("A submission is bound to the approved contents and field name", arguments: [false, true])
+    func confirmField(renamed: Bool) async throws {
+        let remote = SessionRemoteFixture(steps: [
+            .respond(sessionProposal("confirmField", element: "e1")),
+            .respond(sessionProposal("confirmField", element: "e1")),
+        ])
+        await remote.ready()
+        let h = SessionHarness(connections: remote.connections)
+        h.accessibility.makeConfirmable(contents: "Lake Michigan")
+        h.accessibility.focus = .element(FakeWindowAccessibility.search)
+        #expect(await h.start())
+        await h.act()
+        h.controller.setModelFirst(true)
+        await h.submit("Run the search that's already in the box")
+        let prompt = try #require(h.controller.consentPrompt)
+        await h.controller.allowRemoteAndSend(prompt, allowingImages: false, reviewingText: false)
+        await h.settle()
+        let approval = try #require(h.command.approval)
+        #expect(approval.kind == .action(.confirmField, direction: nil))
+        #expect(approval.isModelProposed)
+        #expect(approval.text == "Lake Michigan", "the prompt shows exactly what is submitted")
+        #expect(h.accessibility.performed.isEmpty)
+        if renamed { h.accessibility.renameField("Message Bob") }
+        await h.controller.approve(approval)
+        await h.settle()
+        if renamed {
+            #expect(h.accessibility.performed.isEmpty)
+            #expect(h.command.status.reason == .targetChanged)
+            return
+        }
+        #expect(h.accessibility.performed == [.confirmField])
+        #expect(h.accessibility.value.isEmpty)
+        #expect(h.command.status.reason == .verified)
+        #expect(h.command.approval == nil)
+        #expect(await remote.bodies.count == 1, "a submission ends the task: no further model round")
+        #expect(remote.transport.requests == 0)
+    }
+
+    @Test("A submission is never offered or performed for an unfocused field")
+    func confirmFieldNeedsFocus() async throws {
+        let remote = SessionRemoteFixture(steps: [.respond(sessionProposal("confirmField", element: "e1"))])
+        await remote.ready()
+        let h = SessionHarness(connections: remote.connections)
+        h.accessibility.makeConfirmable(contents: "Lake Michigan")
+        #expect(await h.start())
+        await h.act()
+        h.controller.setModelFirst(true)
+        await h.submit("Run the search that's already in the box")
+        let prompt = try #require(h.controller.consentPrompt)
+        await h.controller.allowRemoteAndSend(prompt, allowingImages: false, reviewingText: false)
+        await h.settle()
+        #expect(await remote.bodies.count == 1)
+        #expect(h.command.approval == nil)
+        #expect(h.command.status.providerFailure != nil, "not offered for the field, so the proposal is invalid")
+        #expect(h.accessibility.performed.isEmpty)
+        #expect(h.accessibility.value == "Lake Michigan")
     }
 
     @Test("A proposed insertion cannot use invented or ambiguous text", arguments: ["Madrid", "Paris"])
@@ -171,6 +230,7 @@ struct SessionRemoteTests {
         await remote.ready()
         let h = SessionHarness(connections: remote.connections)
         #expect(await h.start())
+        h.controller.setModelFirst(false)
         try await h.command.grantConsent(try #require(h.command.remote.consentOffer), allowingImages: false, reviewingText: false)
         h.controller.setModelFirst(true)
         #expect(!h.controller.modelFirst)
@@ -182,6 +242,83 @@ struct SessionRemoteTests {
         await h.submit("show me the search field")
         #expect(h.controller.consentPrompt?.modelFirst == true)
         #expect(await remote.bodies.isEmpty)
+    }
+
+    @Test("A clarification carries only the last text turn and New Topic clears it")
+    func contextualReplies() async throws {
+        let question = "Which side should I look on?"
+        let remote = SessionRemoteFixture(steps: [
+            .respond(sessionProposal("clarify", message: question)), .respond(highlightSearch),
+            .respond(highlightSearch), .respond(highlightSearch)
+        ])
+        await remote.ready()
+        let h = SessionHarness(connections: remote.connections)
+        #expect(await h.start())
+        await h.submit("Where can I adjust the layout?")
+        let prompt = try #require(h.controller.consentPrompt)
+        await h.controller.allowRemoteAndSend(prompt, allowingImages: false, reviewingText: false)
+        await h.settle()
+        #expect(h.command.hasFollowUpContext)
+        await h.submit("On the left")
+        await h.submit("And now?")
+        h.command.forgetExchange()
+        #expect(!h.command.hasFollowUpContext)
+        await h.submit("Start again")
+        let requests = await remote.bodies.map { String(decoding: $0, as: UTF8.self) }
+        try #require(requests.count == 4)
+        #expect(requests[0].contains("Where can I adjust the layout?"))
+        #expect(requests[1].contains(question))
+        #expect(requests[1].contains("Where can I adjust the layout?"))
+        #expect(requests[1].contains("On the left"))
+        #expect(!requests[2].contains(question))
+        #expect(requests[2].contains("On the left"))
+        #expect(!requests[3].contains("And now?"))
+        #expect(h.command.hasFollowUpContext)
+        await h.controller.revokeConsent()
+        #expect(!h.command.hasFollowUpContext)
+        #expect(remote.transport.requests == 0)
+    }
+
+    @Test("The model sees focus and relative bounds, and can continue beyond three calls")
+    func groundedGoal() async throws {
+        let remote = SessionRemoteFixture(steps: [
+            .respond(sessionProposal("focus", element: "e1")),
+            .respond(sessionProposal("insertUserText", element: "e1", textReference: "literal:Ontario")),
+            .respond(sessionProposal("insertUserText", element: "e1", textReference: "literal:Canada")),
+            .respond(sessionProposal("done"))
+        ])
+        await remote.ready()
+        let h = SessionHarness(connections: remote.connections)
+        #expect(await h.start())
+        await h.act()
+        await h.submit("Put Ontario and then Canada in the field.")
+        let prompt = try #require(h.controller.consentPrompt)
+        await h.controller.allowRemoteAndSend(prompt, allowingImages: false, reviewingText: false)
+        await h.settle()
+        for _ in 0..<3 {
+            let approval = try #require(h.command.approval)
+            await h.controller.approve(approval)
+            await h.settle()
+        }
+        let requests = await remote.bodies
+        try #require(requests.count == 4)
+        #expect(h.command.status.reason == .modelDone)
+        for (index, body) in requests.enumerated() {
+            let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let input = try #require(json["input"] as? [[String: Any]])
+            let content = try #require(input.first?["content"] as? [[String: Any]])
+            let text = try #require(content.first?["text"] as? String)
+            let context = try #require(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+            #expect(context["mode"] as? String == "act")
+            let items = try #require(context["elements"] as? [[String: Any]])
+            let first = try #require(items.first)
+            #expect(first["focused"] as? Bool == (index > 0))
+            #expect((first["window_bounds"] as? [Double])?.count == 4)
+            let actions = try #require(first["actions"] as? [String])
+            #expect(actions.contains("insertUserText") == (index > 0))
+            #expect(actions.contains("focus") == (index == 0))
+            #expect((context["prior_outcomes"] as? [String])?.count == index)
+        }
     }
 
     @Test("An unknown request asks for consent first; nothing is sent until Allow and Send")
@@ -248,6 +385,7 @@ struct SessionRemoteTests {
         await remote.ready()
         let h = SessionHarness(connections: remote.connections)
         #expect(await h.start())
+        h.controller.setModelFirst(false)
         await h.submit(openRequest)
         await h.controller.allowRemoteAndSend(try #require(h.controller.consentPrompt), allowingImages: false, reviewingText: false)
         await h.settle()
@@ -364,6 +502,9 @@ struct SessionRemoteTests {
         await h.settle()
         #expect(!h.command.remote.isAvailable)
         #expect(!h.command.remote.consentsToText)
+        #expect(!h.controller.modelFirst)
+        await h.submit("show me the search field")
+        #expect(h.command.highlight != nil)
         await remote.connections.verify(id, model: SessionRemoteFixture.model, includeImage: false)
         await h.settle()
         #expect(h.command.remote.isAvailable)

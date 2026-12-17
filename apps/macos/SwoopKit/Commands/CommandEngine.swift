@@ -199,8 +199,11 @@ public final class CommandEngine {
         }
     }
 
-    public func submitFacts(_ facts: AccessibilityFacts, requestID: UInt64, generation: UInt64, now: UInt64) throws(CommandEngineError) -> CommandDecision {
-        try withFacts(facts) { raw, value, count, out in
+    /// `labelChanged`: the element's label is no longer the one in the
+    /// snapshot the action was planned from (`SWOOP_CMD_FACT_LABEL_CHANGED`).
+    public func submitFacts(_ facts: AccessibilityFacts, requestID: UInt64, generation: UInt64, labelChanged: Bool = false,
+                            now: UInt64) throws(CommandEngineError) -> CommandDecision {
+        try withFacts(facts, labelChanged: labelChanged) { raw, value, count, out in
             swoop_commands_submit_facts(handle, requestID, generation, raw, value, count, now, out)
         }
     }
@@ -215,8 +218,9 @@ public final class CommandEngine {
     }
 
     /// The dispatch boundary: only a `.perform` result authorizes the primitive.
-    public func authorizeDispatch(_ facts: AccessibilityFacts, actionID: UInt64, generation: UInt64, now: UInt64) throws(CommandEngineError) -> CommandDecision {
-        try withFacts(facts) { raw, value, count, out in
+    public func authorizeDispatch(_ facts: AccessibilityFacts, actionID: UInt64, generation: UInt64, labelChanged: Bool = false,
+                                  now: UInt64) throws(CommandEngineError) -> CommandDecision {
+        try withFacts(facts, labelChanged: labelChanged) { raw, value, count, out in
             swoop_commands_authorize_dispatch(handle, actionID, generation, raw, value, count, now, out)
         }
     }
@@ -262,6 +266,9 @@ public final class CommandEngine {
     public struct Proposal: Sendable, Equatable {
         public enum Kind: UInt32, Sendable {
             case highlight = 1, focus = 2, scroll = 3, openMenu = 4, insertUserText = 5, clarify = 6, done = 7, unsupported = 8
+            /// Since ABI 9: press one labeled, actionable button.
+            case press = 9
+            case confirmField = 10
         }
 
         public var requestID: UInt64
@@ -382,7 +389,7 @@ public final class CommandEngine {
         return try Self.decision(raw)
     }
 
-    private func withFacts(_ facts: AccessibilityFacts,
+    private func withFacts(_ facts: AccessibilityFacts, labelChanged: Bool = false,
                            _ call: (UnsafePointer<SwoopCommandFacts>, UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<SwoopCommandDecision>) -> Int32) throws(CommandEngineError) -> CommandDecision {
         var raw = SwoopCommandFacts()
         raw.element_id = facts.elementID
@@ -394,6 +401,7 @@ public final class CommandEngine {
         raw.actions = facts.actions.rawValue
         var flags = Self.elementFlags(enabled: facts.isEnabled, visible: facts.isVisible, secure: facts.isSecure)
         if facts.isBlocked { flags |= UInt32(SWOOP_CMD_FACT_BLOCKED) }
+        if labelChanged { flags |= UInt32(SWOOP_CMD_FACT_LABEL_CHANGED) }
         // A secure field's value is never passed, whatever was read.
         var value: [UInt8] = []
         if !facts.isSecure, let text = facts.value, text.utf8.count <= Int(SWOOP_CMD_MAX_VALUE_BYTES) {

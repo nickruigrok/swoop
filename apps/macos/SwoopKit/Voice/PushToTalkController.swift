@@ -33,6 +33,11 @@ import Combine
 ///   as reaching it.
 /// - Events from a recording that already ended are ignored, so a late final
 ///   can never reach a newer press.
+/// - A hands-free ``VoiceTrigger/conversation`` turn is released by
+///   ``VoiceConversationController`` rather than a key. A physical press of
+///   another trigger takes the microphone from it: the turn is discarded as
+///   `.cancelled(.interrupted)` and the press starts normally. The
+///   conversation trigger is never remembered as held.
 ///
 /// The controller is idle (no microphone, recognizer or timer) except between
 /// a press and its outcome. Call ``cancel(_:)`` before discarding it.
@@ -70,6 +75,15 @@ public final class PushToTalkController: ObservableObject {
     /// published or reported. ``bind(to:)`` uses it to register Escape only
     /// while the talk shortcut owns a recording.
     var recordingDidChange: (@MainActor () -> Void)?
+    /// Hands-free conversation hooks (set by ``VoiceConversationController``).
+    /// Called after the controller's own state is updated, only for
+    /// recordings started by ``VoiceTrigger/conversation``.
+    var conversationSpeech: (@MainActor (_ text: String, _ isFinal: Bool) -> Void)?
+    /// Called after ``onOutcome`` for every outcome of a conversation turn,
+    /// with the physical trigger that took the microphone, if one did.
+    var conversationOutcome: (@MainActor (_ outcome: VoiceOutcome, _ preemptedBy: VoiceTrigger?) -> Void)?
+    /// The physical trigger currently taking the microphone from a conversation turn.
+    private var preemptingTrigger: VoiceTrigger?
 
     private enum StartState {
         /// The start task has not asked the engine yet. Ending now opens nothing.
@@ -154,14 +168,21 @@ public final class PushToTalkController: ObservableObject {
     /// (voice unavailable, reported as `.failed(.unavailable)`).
     @discardableResult
     public func press(_ trigger: VoiceTrigger) -> Bool {
+        if let current = recording, current.trigger == .conversation, trigger != .conversation,
+           !spentTriggers.contains(trigger) {
+            // A physical press always wins over a hands-free turn.
+            preemptingTrigger = trigger
+            end(.cancelled(.interrupted))
+            preemptingTrigger = nil
+        }
         guard recording == nil, !spentTriggers.contains(trigger) else { return false }
         let current = engine.capability(for: configuration)
         guard current.isAvailable else {
             // Held before publishing: if a capability subscriber unregisters
             // this trigger synchronously, its `abandon` clears it again.
-            spentTriggers.insert(trigger)
+            if trigger != .conversation { spentTriggers.insert(trigger) }
             capability = current
-            report(.failed(.unavailable(current)))
+            report(.failed(.unavailable(current)), trigger: trigger)
             return false
         }
         capability = current
@@ -340,10 +361,12 @@ public final class PushToTalkController: ObservableObject {
         case .partial(let text):
             guard recording.heldFinal == nil else { return }
             partialTranscript = text
+            if recording.trigger == .conversation, self.recording === recording { conversationSpeech?(text, false) }
         case .final(let text):
             if recording.releasedAt == nil {
                 recording.heldFinal = text
                 partialTranscript = text
+                if recording.trigger == .conversation, self.recording === recording { conversationSpeech?(text, true) }
             } else {
                 complete(recording, text: text)
             }
@@ -398,7 +421,8 @@ public final class PushToTalkController: ObservableObject {
         guard let recording else { return }
         self.recording = nil
         // Mark the trigger held before publishing or reporting anything.
-        if recording.releasedAt == nil {
+        // A conversation turn has no physical trigger to release.
+        if recording.releasedAt == nil, recording.trigger != .conversation {
             spentTriggers.insert(recording.trigger)
         }
         recordingDidChange?()
@@ -417,15 +441,17 @@ public final class PushToTalkController: ObservableObject {
         recording.handle = nil
         phase = .idle
         partialTranscript = ""
-        report(outcome)
+        report(outcome, trigger: recording.trigger)
     }
 
     private nonisolated static func elapsed(from start: UInt64, to end: UInt64) -> UInt64 {
         end >= start ? end - start : 0
     }
 
-    private func report(_ outcome: VoiceOutcome) {
+    private func report(_ outcome: VoiceOutcome, trigger: VoiceTrigger) {
         lastOutcome = outcome
+        let preemptedBy = preemptingTrigger
         onOutcome?(outcome)
+        if trigger == .conversation { conversationOutcome?(outcome, preemptedBy) }
     }
 }

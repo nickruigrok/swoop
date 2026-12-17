@@ -777,6 +777,27 @@ struct SessionConsentTimingTests {
         #expect(await remote.bodies.isEmpty)
     }
 
+    @Test("Hands-free stays paused between dismissing the consent card and recording the grant")
+    func grantBlocksNewTurn() async throws {
+        let remote = SessionRemoteFixture()
+        await remote.ready()
+        let gated = GatedAssistant(remote.accounts.coordinator)
+        let h = SessionHarness(connections: remote.connections, assistant: gated)
+        #expect(await h.start())
+        await h.submit(openRequest)
+        let prompt = try #require(h.controller.consentPrompt)
+        gated.holdGrants()
+        let grant = Task { await h.controller.allowRemoteAndSend(prompt, allowingImages: false) }
+        #expect(await eventuallyTrue { gated.isWaiting })
+        #expect(h.controller.consentPrompt == nil)
+        #expect(h.controller.blocksConversation)
+        gated.release()
+        await grant.value
+        await h.settle()
+        #expect(h.command.approval?.kind == .payload)
+        #expect(await remote.bodies.isEmpty)
+    }
+
     @Test("An unknown request while the offer is being re-issued gets its card once it is; a newer request drops it")
     func cardWaitsForOffer() async throws {
         for superseded in [false, true] {
@@ -786,12 +807,14 @@ struct SessionConsentTimingTests {
             let h = SessionHarness(connections: remote.connections, assistant: gated)
             #expect(await h.start())
             #expect(h.command.remote.consentOffer != nil)
+            h.controller.setModelFirst(false)
             gated.holdRevocations()
             let revoking = Task { await h.command.revokeConsent() }
             #expect(await eventuallyTrue { h.command.remote.consentOffer == nil })
             await h.controller.submit(openRequest)
             #expect(await eventuallyTrue { h.command.status.reason == .unrecognized })
             #expect(h.controller.consentPrompt == nil, "no offer to bind yet")
+            #expect(h.controller.blocksConversation, "the next turn must wait for the pending offer")
             if superseded { await h.controller.submit("show me the search field") }
             gated.release()
             await revoking.value
