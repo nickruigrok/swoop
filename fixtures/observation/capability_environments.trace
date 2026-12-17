@@ -1,0 +1,33 @@
+# Synthetic capability environments. Outcomes depend only on reported
+# capabilities, never on an operating-system label.
+
+# Semantic access only: zero capture calls.
+environment semantic-only
+scope target=1 image=800x600 window=400x300 at=0ms
+acquire verifier at=1ms expect=unavailable
+frame at=2ms damage=full expect=not-captured
+counters starts=0 delivered=0
+
+# No desktop capabilities: losing target selection ends the idle scope at
+# once, with no capture call and nothing left to retry.
+environment none at=3ms expect=none
+take model at=4ms expect=error
+counters starts=0 stops=0
+
+# Visual access only with unknown damage: full observations, scoped to the window.
+environment visual-only at=5ms
+scope target=1 image=800x600 window=400x300 at=5ms expect=none
+acquire verifier at=6ms expect=start
+frame at=7ms damage=unknown expect=accepted
+take verifier at=8ms expect=full reason=baseline
+ack verifier outcome=processed expect=accepted
+frame at=9ms damage=unknown expect=accepted
+take verifier at=10ms expect=full reason=unknown
+
+# Capture revoked while work is in flight: the scope ends and late results are discarded.
+environment window-picker-only at=11ms expect=none
+environment none at=12ms expect=stop
+ack verifier outcome=processed expect=ignored
+take verifier at=13ms expect=error
+frame at=14ms damage=full expect=not-captured
+counters starts=1 stops=1

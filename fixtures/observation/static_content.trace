@@ -1,0 +1,17 @@
+# Static content: after the initial overview, a truly unchanged window yields
+# no new observations (and therefore no encodes or uploads) for 60 seconds.
+scope target=1 image=1600x1000 window=800x500 origin=0,25 at=0ms
+acquire model at=0ms expect=start
+frame at=16ms damage=full expect=accepted motion=still
+take model at=17ms expect=full reason=baseline frame=1
+ack model outcome=processed expect=accepted
+frame at=1s status=idle expect=idle
+take model at=1001ms expect=unchanged
+frame at=30s status=idle expect=idle
+frame at=30001ms damage=none expect=unchanged
+take model at=30002ms expect=unchanged
+frame at=60s status=idle expect=idle
+take model at=60001ms expect=unchanged
+stats delivered=1 unchanged=3 deferred=0
+counters starts=1 stops=0
+end at=60002ms expect=stop

@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  portable-core:
+    name: Portable core (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Format
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Replay synthetic traces
+        shell: bash
+        run: cargo run --locked -q -p swoop-fake-platform --bin swoop-replay -- --quiet fixtures/observation/*.trace
+      - name: C ABI check
+        if: matrix.os == 'ubuntu-latest'
+        run: make test-abi
+
+  # Share one Apple silicon runner and its Cargo cache across all Mac checks.
+  macos-app:
+    name: macOS app
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show toolchain versions
+        run: |
+          sw_vers
+          xcodebuild -version
+          rustup show active-toolchain || rustup toolchain install
+      - name: Install the arm64 Rust target
+        run: rustup target add aarch64-apple-darwin
+      - name: Portable core, lint and synthetic traces
+        run: make test-core replay
+      - name: C ABI check
+        run: make test-abi
+      - name: Check the Xcode project matches project.yml
+        run: |
+          brew install xcodegen
+          make check-project
+      - name: Swift unit and fixture tests
+        run: make test-macos
+      - name: Release package (local artifact, not uploaded)
+        run: make package

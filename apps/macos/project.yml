@@ -1,0 +1,162 @@
+# XcodeGen spec for the macOS app. Regenerate Swoop.xcodeproj with `make project`.
+# The generated project is committed so a clean checkout builds with Xcode alone.
+name: Swoop
+options:
+  bundleIdPrefix: dev.ruigrok
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+  developmentLanguage: en
+  groupSortPosition: top
+configFiles:
+  Debug: Config/Shared.xcconfig
+  Release: Config/Shared.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    DEAD_CODE_STRIPPING: YES
+    ENABLE_MODULE_VERIFIER: NO
+    GENERATE_INFOPLIST_FILE: YES
+    CLANG_ENABLE_MODULES: YES
+    # The C header module of the Rust core. SwoopKit imports it internally;
+    # targets that link SwoopKit still need to find it during module scanning.
+    SWIFT_INCLUDE_PATHS: $(SRCROOT)/../../crates/swoop-core/include
+  configs:
+    Release:
+      SWIFT_COMPILATION_MODE: wholemodule
+      DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+      # Strip at build time (before signing) instead of in the copy phase.
+      DEPLOYMENT_POSTPROCESSING: YES
+      STRIP_INSTALLED_PRODUCT: YES
+      COPY_PHASE_STRIP: NO
+
+targets:
+  # Static, so the Rust core and Swift services link into the app executable:
+  # one code signature, and the linker dead-strips unused code.
+  SwoopKit:
+    type: framework.static
+    platform: macOS
+    sources:
+      - path: SwoopKit
+    preBuildScripts:
+      - name: Build Rust core
+        script: |
+          "${SRCROOT}/../../scripts/build-core.sh"
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(SWOOP_CORE_LIB_DIR)/libswoop_core.a
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(SWOOP_BUNDLE_IDENTIFIER).kit
+        PRODUCT_NAME: SwoopKit
+        DEFINES_MODULE: YES
+        SKIP_INSTALL: YES
+
+  SwoopKitTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: SwoopKitTests
+    dependencies:
+      - target: SwoopKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(SWOOP_BUNDLE_IDENTIFIER).kit-tests
+        LIBRARY_SEARCH_PATHS: $(inherited) $(SWOOP_CORE_LIB_DIR)
+        OTHER_LDFLAGS: $(inherited) -lswoop_core
+
+  Swoop:
+    type: application
+    platform: macOS
+    sources:
+      - path: Swoop
+    dependencies:
+      - target: SwoopKit
+        embed: false
+    settings:
+      base:
+        PRODUCT_NAME: $(SWOOP_PRODUCT_NAME)
+        LIBRARY_SEARCH_PATHS: $(inherited) $(SWOOP_CORE_LIB_DIR)
+        OTHER_LDFLAGS: $(inherited) -lswoop_core
+        PRODUCT_BUNDLE_IDENTIFIER: $(SWOOP_BUNDLE_IDENTIFIER)
+        INFOPLIST_KEY_LSUIElement: YES
+        INFOPLIST_KEY_CFBundleDisplayName: $(SWOOP_PRODUCT_NAME)
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+        INFOPLIST_KEY_NSHumanReadableCopyright: "Swoop contributors · AGPL-3.0-only"
+        ENABLE_HARDENED_RUNTIME: YES
+
+  # Benchmark baseline: the same menu-bar shell without the core or any feature.
+  # Never packaged or shipped. Used by `make bench` for size and memory comparison.
+  SwoopShellBaseline:
+    type: application
+    platform: macOS
+    sources:
+      - path: Swoop/Shell
+    settings:
+      base:
+        PRODUCT_NAME: SwoopShellBaseline
+        PRODUCT_BUNDLE_IDENTIFIER: $(SWOOP_BUNDLE_IDENTIFIER).shell-baseline
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) SWOOP_SHELL_ONLY
+        INFOPLIST_KEY_LSUIElement: YES
+        ENABLE_HARDENED_RUNTIME: YES
+
+  # Deterministic local test window. A separate app, never bundled with Swoop.
+  SwoopFixture:
+    type: application
+    platform: macOS
+    sources:
+      - path: FixtureApp
+    settings:
+      base:
+        PRODUCT_NAME: SwoopFixture
+        PRODUCT_BUNDLE_IDENTIFIER: $(SWOOP_BUNDLE_IDENTIFIER).fixture
+        INFOPLIST_KEY_CFBundleDisplayName: Swoop Fixture
+        ENABLE_HARDENED_RUNTIME: YES
+
+  SwoopFixtureTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: FixtureAppTests
+    dependencies:
+      - target: SwoopFixture
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(SWOOP_BUNDLE_IDENTIFIER).fixture-tests
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/SwoopFixture.app/Contents/MacOS/SwoopFixture
+        BUNDLE_LOADER: $(TEST_HOST)
+
+schemes:
+  Swoop:
+    build:
+      targets:
+        Swoop: all
+        SwoopKitTests: [test]
+    test:
+      config: Debug
+      gatherCoverageData: false
+      targets:
+        - SwoopKitTests
+    run:
+      config: Debug
+    archive:
+      config: Release
+  SwoopFixture:
+    build:
+      targets:
+        SwoopFixture: all
+        SwoopFixtureTests: [test]
+    test:
+      config: Debug
+      targets:
+        - SwoopFixtureTests
+    run:
+      config: Debug
+  SwoopShellBaseline:
+    build:
+      targets:
+        SwoopShellBaseline: all
+    run:
+      config: Release

@@ -1,0 +1,33 @@
+# Regression case from the plan: frame A changes the search field, B opens a
+# menu and C highlights an item while the consumer is stalled. The next update
+# includes all three areas with C's pixels. D arrives during processing and
+# survives the acknowledgement of C.
+scope target=1 image=1600x1000 window=800x500 at=0ms
+acquire verifier at=0ms expect=start
+frame at=0ms damage=full
+take verifier at=1ms expect=full reason=baseline frame=1
+ack verifier outcome=processed expect=accepted
+# A
+frame at=16ms damage=100,80,400x60 expect=accepted
+# B (with an idle sample afterwards, which must not erase pending work)
+frame at=33ms damage=900,140,300x400 expect=accepted
+frame at=40ms status=idle expect=idle
+# C
+frame at=50ms damage=900,260,300x40 expect=accepted
+take verifier at=60ms expect=regions frame=5 covers=100,80,400x60;900,140,300x400;900,260,300x40
+# D
+frame at=70ms damage=40,900,200x40 expect=accepted
+take verifier at=71ms expect=busy
+ack verifier outcome=processed expect=accepted
+take verifier at=80ms expect=regions exact=40,900,200x40 frame=6
+ack verifier outcome=processed expect=accepted
+ack verifier outcome=processed expect=ignored
+take verifier at=90ms expect=unchanged
+# A failed consumption merges its changes back
+frame at=100ms damage=0,0,50x50 expect=accepted
+take verifier at=101ms expect=regions exact=0,0,50x50
+frame at=102ms damage=60,0,50x50 expect=accepted
+ack verifier outcome=failed expect=requeued
+take verifier at=103ms expect=regions exact=0,0,50x50;60,0,50x50
+ack verifier outcome=processed expect=accepted
+end at=200ms expect=stop

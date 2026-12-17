@@ -1,0 +1,13 @@
+# A small animation is still observed, but must not postpone scroll settling.
+scope target=1 image=1600x1000 window=800x500 at=0ms
+acquire model at=0ms expect=start
+frame at=0ms damage=full expect=accepted motion=still
+take model at=1ms expect=full
+ack model outcome=processed expect=accepted
+frame at=100ms damage=0,200,1600x600 expect=accepted motion=moving
+frame at=150ms damage=10,10,32x32 expect=accepted motion=moving
+frame at=190ms damage=10,10,32x32 expect=accepted motion=moving
+take model at=200ms expect=regions frame=4
+ack model outcome=processed expect=accepted
+frame at=220ms damage=10,10,32x32 expect=accepted motion=still
+end at=250ms expect=stop

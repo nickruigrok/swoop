@@ -1,0 +1,23 @@
+# Lost frames, missing metadata, inconsistent dimensions and a monitor
+# disconnect all force a conservative refresh. No stale crop is ever applied.
+scope target=1 image=1600x1000 window=800x500 at=0ms
+acquire verifier at=0ms expect=start
+frame at=0ms damage=full
+take verifier at=1ms expect=full
+ack verifier outcome=processed expect=accepted
+frame at=10ms damage=0,0,10x10 lost=2 expect=discontinuity
+take verifier at=11ms expect=full reason=discontinuity
+ack verifier outcome=processed expect=accepted
+frame at=20ms damage=unknown expect=accepted
+take verifier at=21ms expect=full reason=unknown
+ack verifier outcome=processed expect=accepted
+frame at=30ms size=1599x1000 damage=0,0,10x10 expect=discontinuity
+take verifier at=31ms expect=nothing
+# Display disconnected: capture is suspended, then resumes
+frame at=40ms status=suspended expect=discontinuity
+frame at=50ms damage=0,0,10x10 expect=accepted
+take verifier at=51ms expect=full reason=discontinuity
+ack verifier outcome=processed expect=accepted
+frame at=60ms status=idle lost=1 expect=discontinuity
+take verifier at=61ms expect=nothing
+end at=70ms expect=stop
