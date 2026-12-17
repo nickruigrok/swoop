@@ -6,14 +6,18 @@ import SwoopKit
 struct TargetPickerView: View {
     let windows: [WindowDescriptor]
     let suggestion: WindowDescriptor?
+    /// Why the previous session ended on its own, if it did.
+    let notice: String?
     let onCancel: () -> Void
     let onSelect: (WindowDescriptor) -> Void
 
     @State private var selection: CGWindowID?
 
-    init(windows: [WindowDescriptor], suggestion: WindowDescriptor?, onCancel: @escaping () -> Void, onSelect: @escaping (WindowDescriptor) -> Void) {
+    init(windows: [WindowDescriptor], suggestion: WindowDescriptor?, notice: String? = nil,
+         onCancel: @escaping () -> Void, onSelect: @escaping (WindowDescriptor) -> Void) {
         self.windows = windows
         self.suggestion = suggestion
+        self.notice = notice
         self.onCancel = onCancel
         self.onSelect = onSelect
         _selection = State(initialValue: suggestion?.windowNumber)
@@ -21,6 +25,11 @@ struct TargetPickerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if let notice {
+                Label(notice, systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             Text("Which window should Swoop work with?")
                 .font(.headline)
             if windows.isEmpty {

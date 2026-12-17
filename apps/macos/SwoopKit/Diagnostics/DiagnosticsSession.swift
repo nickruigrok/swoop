@@ -19,7 +19,7 @@ public typealias WindowLookup = @Sendable (_ windowNumber: CGWindowID) -> Window
 /// Graphics global coordinates). Injected so tests control display moves.
 public typealias ScaleLookup = @MainActor (_ globalBounds: CGRect) -> CGFloat?
 
-/// Developer diagnostics for one selected window (milestone M1): shows changed
+/// Developer diagnostics for one selected window: shows changed
 /// regions, the chosen observation, suppressed updates, frame age, retained
 /// buffers and memory. A simulated model-policy consumer can be slowed down to
 /// demonstrate that skipped frames lose no changes. No input is ever posted and

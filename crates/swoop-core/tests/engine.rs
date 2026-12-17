@@ -1,4 +1,5 @@
 //! Engine behavior through the public Rust API with injected time.
+#![cfg(test)]
 
 use swoop_core::*;
 
@@ -133,7 +134,9 @@ fn slow_consumer_receives_every_change_with_newest_pixels() {
     let delivered = observation.regions.clone();
     for rect in [SEARCH, MENU, ITEM] {
         let mut set = observation::DamageSet::new();
-        delivered.iter().for_each(|r| set.add(*r));
+        for r in &delivered {
+            set.add(*r);
+        }
         assert!(set.covers(&rect), "{rect:?} missing from {delivered:?}");
     }
 
@@ -829,7 +832,7 @@ fn new_scope_makes_old_tickets_and_frames_stale() {
 /// apply afterwards.
 #[test]
 fn randomized_tickets_are_single_use() {
-    let mut state = 0xC0FFEEu64;
+    let mut state = 0x00C0_FFEE_u64;
     let mut next = move |bound: u64| {
         state = state
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -846,10 +849,10 @@ fn randomized_tickets_are_single_use() {
         match next(5) {
             0 | 1 => {
                 let rect = PixelRect::new(
-                    next(1500) as i32,
-                    next(900) as i32,
-                    1 + next(100) as u32,
-                    1 + next(100) as u32,
+                    i32::try_from(next(1500)).unwrap(),
+                    i32::try_from(next(900)).unwrap(),
+                    1 + u32::try_from(next(100)).unwrap(),
+                    1 + u32::try_from(next(100)).unwrap(),
                 );
                 h.changed(time, &[rect]);
             }
@@ -869,7 +872,9 @@ fn randomized_tickets_are_single_use() {
                     );
                     used.push(ticket);
                 }
-                if let Some(&old) = used.get(next(used.len().max(1) as u64) as usize) {
+                if let Some(&old) =
+                    used.get(usize::try_from(next(used.len().max(1) as u64)).unwrap())
+                {
                     assert_eq!(
                         h.engine
                             .acknowledge(Consumer::Verifier, old, ConsumeOutcome::Processed),

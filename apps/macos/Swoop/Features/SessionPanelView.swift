@@ -1,52 +1,148 @@
+import AppKit
 import SwiftUI
 import SwoopKit
 
-/// The interactive session panel: target, mode, request entry, developer
-/// diagnostics and an always-available Stop button.
+/// The interactive session panel: target, mode, connection, request entry,
+/// approvals, the outcome in words, developer diagnostics and an
+/// always-available Stop button.
 struct SessionPanelView: View {
     @ObservedObject var model: SessionModel
+    @ObservedObject var controller: SessionController
+
+    init(model: SessionModel) {
+        self.model = model
+        self.controller = model.controller
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Target").font(.caption).foregroundStyle(.secondary)
-                Text(model.target.displayName).font(.headline).lineLimit(2)
-            }
+        VStack(alignment: .leading, spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Target").font(.caption).foregroundStyle(.secondary)
+                        Text(model.target.displayName).font(.headline).lineLimit(2)
+                        if let privacy = controller.privacyNotice {
+                            Label(privacy, systemImage: "hand.raised")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
 
-            Picker("Mode", selection: $model.mode) {
-                Text("Guide").tag(SessionMode.guide)
-                Text("Act").tag(SessionMode.act).disabled(true)
-            }
-            .pickerStyle(.segmented)
-            .onChange(of: model.mode) { _, mode in
-                if mode == .act { model.mode = .guide }
-            }
-            Text("Guide points and explains. Act stays off until physical takeover detection is available.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                    if let command = controller.command {
+                        SessionModeView(controller: controller, command: command, permissions: model.permissionActions,
+                                        refresh: { model.refreshPermissions() })
+                            .id(model.permissionRequests)
+                    }
+                    if let connections = model.connections {
+                        ConnectionPickerView(controller: connections)
+                    }
 
-            TextField("Typed requests arrive in the next milestone", text: .constant(""))
-                .disabled(true)
-                .accessibilityHint("Not available yet")
+                    Divider()
+                    RequestSectionView(model: model)
+                    if let command = controller.command {
+                        SessionActivityIndicators(command: command, isCapturing: model.isCapturingImage)
+                        CommandCardsView(controller: controller, command: command, permissions: model.permissionActions,
+                                         refresh: { model.refreshPermissions() })
+                        CommandStatusView(controller: controller, command: command)
+                        RemoteSessionView(controller: controller, command: command)
+                    } else {
+                        CommandStatusView.unavailable(controller.engineError)
+                    }
 
-            Divider()
-            DiagnosticsSectionView(model: model)
-            Spacer(minLength: 0)
-
-            HStack {
-                Spacer()
-                Button(role: .destructive) { model.end() } label: {
-                    Label("Stop", systemImage: "stop.fill").frame(minWidth: 80)
+                    Divider()
+                    DisclosureGroup("Visual diagnostics (developer)") {
+                        DiagnosticsSectionView(model: model)
+                    }
+                    .font(.subheadline)
                 }
-                .keyboardShortcut(.cancelAction)
-                .controlSize(.large)
-                .accessibilityHint("Ends the session and releases capture")
+                .padding()
             }
+            Divider()
+            StopRow(model: model, controller: controller, pushToTalk: model.voice.pushToTalk)
+                .padding()
         }
-        .padding()
         .frame(minWidth: 400, minHeight: 520)
         .onAppear { model.refreshPermissions() }
+        // Access changed in System Settings is picked up when Swoop is active again.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshPermissions()
+        }
     }
+}
+
+/// The consent card and the pending approval, if any. At most one approval
+/// exists at a time; it can only be answered from here.
+private struct CommandCardsView: View {
+    @ObservedObject var controller: SessionController
+    @ObservedObject var command: CommandSession
+    let permissions: SessionPermissionActions
+    let refresh: () -> Void
+
+    var body: some View {
+        if let prompt = controller.consentPrompt {
+            SessionConsentCard(controller: controller, prompt: prompt, permissions: permissions, refresh: refresh).id(prompt.id)
+        }
+        if let approval = command.approval {
+            switch approval.kind {
+            case .action: ActionApprovalCard(controller: controller, approval: approval).id(approval.id)
+            case .payload: PayloadApprovalCard(controller: controller, approval: approval).id(approval.id)
+            }
+        }
+    }
+}
+
+/// Stop is always available. Escape cancels the spoken request while voice
+/// is active, then the consent card, approval or running work; with nothing
+/// to cancel, Escape is Stop. Exactly one button owns Escape: both are
+/// decided in one view that observes the command session.
+private struct StopRow: View {
+    let model: SessionModel
+    @ObservedObject var controller: SessionController
+    @ObservedObject var pushToTalk: PushToTalkController
+
+    var body: some View {
+        if let command = controller.command {
+            Observing(command) { row }
+        } else {
+            row
+        }
+    }
+
+    private var row: some View {
+        // The voice Cancel in the request section owns Escape during a press.
+        let voiceActive = pushToTalk.phase.isActive
+        let cancelsWork = controller.escapeCancelsWork && !voiceActive
+        return HStack {
+            if cancelsWork {
+                Button("Cancel") { model.escape() }
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityHint("Cancels the current request. Nothing more is done")
+            }
+            Spacer()
+            Button(role: .destructive) { model.end() } label: {
+                Label("Stop", systemImage: "stop.fill").frame(minWidth: 80)
+            }
+            .keyboardShortcut(voiceActive || cancelsWork ? nil : .cancelAction)
+            .controlSize(.large)
+            .accessibilityHint("Ends the session, stops listening, cancels remote work and releases capture")
+        }
+    }
+}
+
+/// Re-renders `content` whenever `object` changes, for views that read it
+/// through another model (``SessionModel/canSubmitDraft``,
+/// ``SessionController/escapeCancelsWork``) and would otherwise miss the change.
+struct Observing<Object: ObservableObject, Content: View>: View {
+    @ObservedObject private var object: Object
+    private let content: () -> Content
+
+    init(_ object: Object, @ViewBuilder content: @escaping () -> Content) {
+        self.object = object
+        self.content = content
+    }
+
+    var body: some View { content() }
 }
 
 private struct DiagnosticsSectionView: View {
@@ -54,7 +150,6 @@ private struct DiagnosticsSectionView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Visual diagnostics (developer)").font(.subheadline.bold())
             if let session = model.diagnostics {
                 DiagnosticsDetailView(session: session, model: model)
                     .id(ObjectIdentifier(session))

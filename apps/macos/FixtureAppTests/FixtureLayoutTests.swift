@@ -21,6 +21,21 @@ struct FixtureLayoutTests {
         #expect(content.marker.frame == FixtureLayout.marker)
     }
 
+    @Test("The optional secure field is removed entirely and restored empty")
+    func removeSecureField() {
+        #expect(content.passwordField.superview === content)
+        content.passwordField.stringValue = "synthetic"
+        content.passwordToggle.state = .off
+        content.togglePasswordField()
+        #expect(content.passwordField.superview == nil)
+        #expect(content.passwordField.stringValue.isEmpty)
+        content.passwordToggle.state = .on
+        content.togglePasswordField()
+        #expect(content.passwordField.superview === content)
+        #expect(content.passwordField.frame == FixtureLayout.passwordField)
+        #expect(content.passwordField.stringValue.isEmpty)
+    }
+
     @Test("Exposes the semantics the acceptance scenarios need")
     func semantics() {
         #expect(content.searchField.accessibilityLabel() == "Search")
@@ -33,6 +48,49 @@ struct FixtureLayoutTests {
         #expect(FixtureListView.title(forRow: 0) == "Item 001")
         let identifiers = content.subviews.map { $0.accessibilityIdentifier() }
         #expect(Set(identifiers).count == identifiers.count, "identifiers are unique")
+    }
+
+    @Test("The default list scrolls but stays small enough for one bounded Accessibility query")
+    func defaultList() {
+        #expect(content.list.rowCount == FixtureLayout.listRowCount)
+        #expect(FixtureLayout.listRowCount == 40)
+        let rowsHeight = CGFloat(FixtureLayout.listRowCount) * FixtureLayout.listRowHeight
+        #expect(rowsHeight > FixtureLayout.list.height, "more rows than the list shows, so it can scroll")
+        #expect(FixtureLayout.listRowCount < 100, "rows and their cells must leave room in a 200-node query")
+        #expect(FixtureListView.title(forRow: FixtureLayout.listRowCount - 1) == "Item 040")
+    }
+
+    @Test("Launch arguments select the stress list and reject invalid values")
+    func launchArguments() {
+        #expect(FixtureOptions(arguments: ["SwoopFixture"]).listRowCount == FixtureLayout.listRowCount)
+        #expect(FixtureOptions(arguments: ["SwoopFixture", "--list-rows", "200"]).listRowCount == FixtureLayout.stressListRowCount)
+        for invalid in ["0", "-5", "1001", "many", ""] {
+            #expect(FixtureOptions(arguments: ["SwoopFixture", "--list-rows", invalid]).listRowCount == FixtureLayout.listRowCount)
+        }
+        #expect(FixtureOptions(arguments: ["SwoopFixture", "--list-rows"]).listRowCount == FixtureLayout.listRowCount)
+        let options = FixtureOptions(arguments: ["SwoopFixture", "--animate-spinner", "--delayed-task-seconds", "0.25", "--list-rows", "7"])
+        #expect(options.animateSpinner && options.delayedTaskSeconds == 0.25 && options.listRowCount == 7)
+        #expect(FixtureOptions(arguments: ["SwoopFixture", "--delayed-task-seconds", "-1"]).delayedTaskSeconds == FixtureLayout.defaultDelayedTaskSeconds)
+
+        let stress = FixtureContentView(options: FixtureOptions(listRowCount: FixtureLayout.stressListRowCount))
+        #expect(stress.list.table.numberOfRows == FixtureLayout.stressListRowCount)
+        #expect(stress.list.frame == FixtureLayout.list, "the stress case changes rows only, never the layout")
+    }
+
+    @Test("Custom surface tiles are enabled buttons, so Settings is an eligible target")
+    func tileEligibility() {
+        let tiles = content.customSurface.tileElements
+        #expect(tiles.count == FixtureLayout.surfaceTiles.count)
+        for (element, tile) in zip(tiles, FixtureLayout.surfaceTiles) {
+            let frame = element.accessibilityFrameInParentSpace()
+            #expect(frame.minX == tile.frame.minX)
+            #expect(content.customSurface.bounds.height - frame.maxY == tile.frame.minY)
+            #expect(frame.size == tile.frame.size)
+        }
+        #expect(tiles.allSatisfy { $0.accessibilityRole() == .button && $0.isAccessibilityEnabled() })
+        #expect(tiles.filter { $0.accessibilityLabel() == "Settings" }.count == 1, "exactly one Settings control")
+        let saveTitles = content.subviews.compactMap { ($0 as? NSButton)?.title }.filter { $0 == "Save" }
+        #expect(saveTitles.count == 2, "exactly two Save buttons, for the ambiguity check")
     }
 
     @Test("Custom surface labels can be hidden")

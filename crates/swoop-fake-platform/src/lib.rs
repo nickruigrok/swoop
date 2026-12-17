@@ -33,6 +33,7 @@ pub enum SyntheticEnvironment {
 }
 
 impl SyntheticEnvironment {
+    #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "all" => Self::AllCapabilities,
@@ -44,6 +45,7 @@ impl SyntheticEnvironment {
         })
     }
 
+    #[must_use]
     pub fn capabilities(self) -> Capabilities {
         use CapabilityStatus::{Available, Unsupported};
         let all = Capabilities::all(Available);
@@ -94,6 +96,7 @@ pub struct SyntheticFrame {
 }
 
 impl SyntheticFrame {
+    #[must_use]
     pub fn complete(time_ns: u64, rects: &[PixelRect]) -> Self {
         Self {
             time_ns,
@@ -129,12 +132,15 @@ pub struct FakePlatform {
 }
 
 impl FakePlatform {
-    pub fn new(environment: SyntheticEnvironment) -> Self {
+    /// A platform in `environment` with no target selected and time at zero.
+    ///
+    /// # Errors
+    ///
+    /// The engine's error if it rejects the environment's capabilities.
+    pub fn new(environment: SyntheticEnvironment) -> Result<Self, EngineError> {
         let mut engine = Engine::default();
-        engine
-            .set_capabilities(environment.capabilities(), 0)
-            .expect("time starts at zero");
-        Self {
+        engine.set_capabilities(environment.capabilities(), 0)?;
+        Ok(Self {
             engine,
             stream_running: false,
             session_id: 0,
@@ -143,17 +149,20 @@ impl FakePlatform {
             transform: None,
             next_sequence: 1,
             counters: AdapterCounters::default(),
-        }
+        })
     }
 
+    #[must_use]
     pub fn engine(&self) -> &Engine {
         &self.engine
     }
 
+    #[must_use]
     pub fn is_streaming(&self) -> bool {
         self.stream_running
     }
 
+    #[must_use]
     pub fn geometry_revision(&self) -> u64 {
         self.geometry_revision
     }
@@ -178,6 +187,12 @@ impl FakePlatform {
         update
     }
 
+    /// Replaces the capabilities with the environment's.
+    ///
+    /// # Errors
+    ///
+    /// The engine's error for an invalid argument or state, or a clock that
+    /// moved backwards.
     pub fn set_environment(
         &mut self,
         environment: SyntheticEnvironment,
@@ -191,6 +206,11 @@ impl FakePlatform {
 
     /// The user selects a window. Each selection is a new session with a
     /// fresh, session-scoped target ID.
+    ///
+    /// # Errors
+    ///
+    /// The engine's error for an invalid argument or state, or a clock that
+    /// moved backwards.
     pub fn select_target(
         &mut self,
         target_id: u64,
@@ -214,6 +234,12 @@ impl FakePlatform {
         Ok(self.apply(update))
     }
 
+    /// Moves, resizes or rescales the selected window: a new geometry revision.
+    ///
+    /// # Errors
+    ///
+    /// The engine's error for an invalid argument or state, or a clock that
+    /// moved backwards.
     pub fn change_geometry(
         &mut self,
         transform: ObservationTransform,
@@ -226,21 +252,45 @@ impl FakePlatform {
         Ok(())
     }
 
+    /// Ends the scope, stopping the stream.
+    ///
+    /// # Errors
+    ///
+    /// The engine's error for an invalid argument or state, or a clock that
+    /// moved backwards.
     pub fn end(&mut self, reason: EndReason, now: u64) -> Result<CaptureUpdate, EngineError> {
         let update = self.engine.end_scope(reason, now)?;
         Ok(self.apply(update))
     }
 
+    /// Attaches `consumer`, starting the stream if needed.
+    ///
+    /// # Errors
+    ///
+    /// The engine's error for an invalid argument or state, or a clock that
+    /// moved backwards.
     pub fn acquire(&mut self, consumer: Consumer, now: u64) -> Result<CaptureUpdate, EngineError> {
         let update = self.engine.acquire_capture(consumer, now)?;
         Ok(self.apply(update))
     }
 
+    /// Detaches `consumer`; the stream stops after the grace period.
+    ///
+    /// # Errors
+    ///
+    /// The engine's error for an invalid argument or state, or a clock that
+    /// moved backwards.
     pub fn release(&mut self, consumer: Consumer, now: u64) -> Result<CaptureUpdate, EngineError> {
         let update = self.engine.release_capture(consumer, now)?;
         Ok(self.apply(update))
     }
 
+    /// Processes expired deadlines.
+    ///
+    /// # Errors
+    ///
+    /// The engine's error for an invalid argument or state, or a clock that
+    /// moved backwards.
     pub fn poll(&mut self, now: u64) -> Result<CaptureUpdate, EngineError> {
         let update = self.engine.poll(now)?;
         Ok(self.apply(update))
@@ -248,6 +298,11 @@ impl FakePlatform {
 
     /// Produces a sample from the fake stream. Nothing is produced while the
     /// stream is stopped.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::InvalidState`] without a target, or the engine's error
+    /// for a frame it rejects.
     pub fn deliver(&mut self, frame: &SyntheticFrame) -> Result<Delivery, EngineError> {
         if !self.stream_running {
             self.counters.frames_not_captured += 1;
@@ -284,6 +339,12 @@ impl FakePlatform {
         ))
     }
 
+    /// Takes the next observation for `consumer`.
+    ///
+    /// # Errors
+    ///
+    /// The engine's error for an invalid argument or state, or a clock that
+    /// moved backwards.
     pub fn take(&mut self, consumer: Consumer, now: u64) -> Result<Observation, EngineError> {
         self.engine.take_observation(consumer, now)
     }
@@ -297,6 +358,12 @@ impl FakePlatform {
         self.engine.acknowledge(consumer, ticket, outcome)
     }
 
+    /// Maps a pixel rectangle at `revision` to window points.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Stale`] for another revision, or the engine's error for
+    /// an invalid rectangle or state.
     pub fn map(&self, revision: u64, rect: &PixelRect) -> Result<PointRect, EngineError> {
         self.engine.map_pixel_rect(revision, rect)
     }

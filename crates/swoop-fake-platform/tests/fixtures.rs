@@ -1,4 +1,5 @@
 //! Replays every synthetic trace in `fixtures/observation`.
+#![cfg(test)]
 
 use std::path::PathBuf;
 
@@ -18,7 +19,7 @@ fn every_fixture_trace_passes() {
     let paths = fixtures();
     assert!(
         paths.len() >= 7,
-        "expected the M1 fixture set, found {paths:?}"
+        "expected the full fixture set, found {paths:?}"
     );
     let mut failures = Vec::new();
     for path in &paths {

@@ -64,6 +64,7 @@ pub struct PixelRect {
 }
 
 impl PixelRect {
+    #[must_use]
     pub const fn new(x: i32, y: i32, width: u32, height: u32) -> Self {
         Self {
             x,
@@ -74,6 +75,12 @@ impl PixelRect {
     }
 
     /// Checks coordinate and dimension bounds. Empty rectangles are valid.
+    ///
+    /// # Errors
+    ///
+    /// [`GeometryError::InvalidDimension`] if a dimension exceeds
+    /// [`MAX_DIMENSION`], [`GeometryError::InvalidCoordinate`] if the origin
+    /// exceeds [`MAX_COORDINATE`].
     pub fn validate(&self) -> Result<(), GeometryError> {
         if self.width > MAX_DIMENSION || self.height > MAX_DIMENSION {
             return Err(GeometryError::InvalidDimension);
@@ -86,31 +93,38 @@ impl PixelRect {
         Ok(())
     }
 
+    #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.width == 0 || self.height == 0
     }
 
+    #[must_use]
     pub const fn left(&self) -> i64 {
         self.x as i64
     }
 
+    #[must_use]
     pub const fn top(&self) -> i64 {
         self.y as i64
     }
 
+    #[must_use]
     pub const fn right(&self) -> i64 {
         self.x as i64 + self.width as i64
     }
 
+    #[must_use]
     pub const fn bottom(&self) -> i64 {
         self.y as i64 + self.height as i64
     }
 
+    #[must_use]
     pub const fn area(&self) -> u64 {
         self.width as u64 * self.height as u64
     }
 
     /// The overlapping part of two rectangles, or `None` if they do not overlap.
+    #[must_use]
     pub fn intersection(&self, other: &Self) -> Option<Self> {
         let left = self.left().max(other.left());
         let top = self.top().max(other.top());
@@ -123,6 +137,7 @@ impl PixelRect {
     }
 
     /// The smallest rectangle containing both inputs. Empty inputs are ignored.
+    #[must_use]
     pub fn bounding_union(&self, other: &Self) -> Self {
         if self.is_empty() {
             return *other;
@@ -139,10 +154,12 @@ impl PixelRect {
         Self::from_edges(left, top, right, bottom).unwrap_or(*self)
     }
 
+    #[must_use]
     pub fn overlaps(&self, other: &Self) -> bool {
         self.intersection(other).is_some()
     }
 
+    #[must_use]
     pub fn contains(&self, other: &Self) -> bool {
         other.is_empty()
             || (other.left() >= self.left()
@@ -158,12 +175,26 @@ impl PixelRect {
         let height = u32::try_from(bottom - top).ok()?;
         Some(Self::new(x, y, width, height))
     }
+
+    /// The edges as floating-point pixel coordinates: left, top, right, bottom.
+    /// Exact, because every edge is far inside `f64`'s 53-bit mantissa.
+    fn float_edges(&self) -> (f64, f64, f64, f64) {
+        let left = f64::from(self.x);
+        let top = f64::from(self.y);
+        (
+            left,
+            top,
+            left + f64::from(self.width),
+            top + f64::from(self.height),
+        )
+    }
 }
 
 /// Exact area covered by the union of `rects`, counting overlaps once.
 ///
 /// Uses coordinate compression. Intended for the small, bounded sets the
 /// engine works with (at most a few dozen rectangles).
+#[must_use]
 pub fn union_area(rects: &[PixelRect]) -> u64 {
     let rects: Vec<&PixelRect> = rects.iter().filter(|r| !r.is_empty()).collect();
     match rects.len() {
@@ -201,7 +232,8 @@ pub fn union_area(rects: &[PixelRect]) -> u64 {
             }
         }
         covered += end - start;
-        total += (x1 - x0) as u64 * covered as u64;
+        // Both are non-negative: `xs` is sorted and every span has top <= bottom.
+        total += (x1 - x0).unsigned_abs() * covered.unsigned_abs();
     }
     total
 }
@@ -216,6 +248,7 @@ pub struct PointRect {
 }
 
 impl PointRect {
+    #[must_use]
     pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
         Self {
             x,
@@ -246,6 +279,11 @@ pub struct ObservationTransform {
 
 impl ObservationTransform {
     /// Validates ranges before any arithmetic depends on them.
+    ///
+    /// # Errors
+    ///
+    /// The [`GeometryError`] for the first out-of-range dimension, coordinate
+    /// or non-finite value, or [`GeometryError::ContentOutsideImage`].
     pub fn validate(&self) -> Result<(), GeometryError> {
         if self.image_width == 0
             || self.image_height == 0
@@ -288,14 +326,21 @@ impl ObservationTransform {
     }
 
     /// Image pixels per window point, horizontally and vertically.
+    #[must_use]
     pub fn pixels_per_point(&self) -> (f64, f64) {
         (
-            self.content.width as f64 / self.window_width,
-            self.content.height as f64 / self.window_height,
+            f64::from(self.content.width) / self.window_width,
+            f64::from(self.content.height) / self.window_height,
         )
     }
 
     /// Area in image pixels that corresponds to `points_squared` logical square points.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a finite, positive area; the cast saturates"
+    )]
     pub fn points_squared_to_pixels(&self, points_squared: f64) -> u64 {
         let (sx, sy) = self.pixels_per_point();
         let pixels = points_squared * sx * sy;
@@ -308,14 +353,15 @@ impl ObservationTransform {
 
     /// Maps an image pixel position to window points. Rejects positions
     /// outside the content rectangle (for example letterbox bars).
+    ///
+    /// # Errors
+    ///
+    /// [`GeometryError::NonFinite`] or [`GeometryError::OutOfRange`].
     pub fn image_to_window(&self, px: f64, py: f64) -> Result<(f64, f64), GeometryError> {
         if !px.is_finite() || !py.is_finite() {
             return Err(GeometryError::NonFinite);
         }
-        let left = self.content.left() as f64;
-        let top = self.content.top() as f64;
-        let right = self.content.right() as f64;
-        let bottom = self.content.bottom() as f64;
+        let (left, top, right, bottom) = self.content.float_edges();
         if px < left || px > right || py < top || py > bottom {
             return Err(GeometryError::OutOfRange);
         }
@@ -324,6 +370,10 @@ impl ObservationTransform {
     }
 
     /// Maps a window point to image pixels. Rejects points outside the window.
+    ///
+    /// # Errors
+    ///
+    /// [`GeometryError::NonFinite`] or [`GeometryError::OutOfRange`].
     pub fn window_to_image(&self, x: f64, y: f64) -> Result<(f64, f64), GeometryError> {
         if !x.is_finite() || !y.is_finite() {
             return Err(GeometryError::NonFinite);
@@ -332,13 +382,15 @@ impl ObservationTransform {
             return Err(GeometryError::OutOfRange);
         }
         let (sx, sy) = self.pixels_per_point();
-        Ok((
-            self.content.left() as f64 + x * sx,
-            self.content.top() as f64 + y * sy,
-        ))
+        let (left, top, _, _) = self.content.float_edges();
+        Ok((left + x * sx, top + y * sy))
     }
 
     /// Maps a window point to global logical points (top-left origin).
+    ///
+    /// # Errors
+    ///
+    /// [`GeometryError::NonFinite`] for a NaN or infinite input.
     pub fn window_to_global(&self, x: f64, y: f64) -> Result<(f64, f64), GeometryError> {
         if !x.is_finite() || !y.is_finite() {
             return Err(GeometryError::NonFinite);
@@ -348,6 +400,10 @@ impl ObservationTransform {
 
     /// Maps a normalized position in the delivered image (0...1 on both axes,
     /// as a model might report it) to window points.
+    ///
+    /// # Errors
+    ///
+    /// [`GeometryError::NonFinite`] or [`GeometryError::OutOfRange`].
     pub fn normalized_to_window(&self, nx: f64, ny: f64) -> Result<(f64, f64), GeometryError> {
         if !nx.is_finite() || !ny.is_finite() {
             return Err(GeometryError::NonFinite);
@@ -355,18 +411,27 @@ impl ObservationTransform {
         if !(0.0..=1.0).contains(&nx) || !(0.0..=1.0).contains(&ny) {
             return Err(GeometryError::OutOfRange);
         }
-        self.image_to_window(nx * self.image_width as f64, ny * self.image_height as f64)
+        self.image_to_window(
+            nx * f64::from(self.image_width),
+            ny * f64::from(self.image_height),
+        )
     }
 
     /// Maps a pixel rectangle to window points after clipping it to the
-    /// content rectangle. Fails if nothing remains after clipping.
+    /// content rectangle.
+    ///
+    /// # Errors
+    ///
+    /// The [`PixelRect::validate`] error, or [`GeometryError::OutOfRange`] if
+    /// nothing remains after clipping.
     pub fn pixel_rect_to_window(&self, rect: &PixelRect) -> Result<PointRect, GeometryError> {
         rect.validate()?;
         let clipped = rect
             .intersection(&self.content)
             .ok_or(GeometryError::OutOfRange)?;
-        let (x0, y0) = self.image_to_window(clipped.left() as f64, clipped.top() as f64)?;
-        let (x1, y1) = self.image_to_window(clipped.right() as f64, clipped.bottom() as f64)?;
+        let (left, top, right, bottom) = clipped.float_edges();
+        let (x0, y0) = self.image_to_window(left, top)?;
+        let (x1, y1) = self.image_to_window(right, bottom)?;
         Ok(PointRect::new(x0, y0, x1 - x0, y1 - y0))
     }
 }
@@ -374,6 +439,16 @@ impl ObservationTransform {
 /// Recommended capture size for a window: backing-scale pixels, limited so the
 /// long edge does not exceed `max_long_edge`, aspect ratio preserved and never
 /// upscaled beyond the window's native pixel size.
+///
+/// # Errors
+///
+/// [`GeometryError::NonFinite`] for a NaN or infinite input, and
+/// [`GeometryError::InvalidDimension`] for an out-of-range size, scale or limit.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the result is whole numbers in 1..=MAX_DIMENSION"
+)]
 pub fn recommended_capture_size(
     window_width: f64,
     window_height: f64,
@@ -399,10 +474,10 @@ pub fn recommended_capture_size(
     let native_w = window_width * scale;
     let native_h = window_height * scale;
     let long_edge = native_w.max(native_h);
-    let factor = (max_long_edge as f64 / long_edge).min(1.0);
+    let factor = (f64::from(max_long_edge) / long_edge).min(1.0);
     let width = (native_w * factor).round().max(1.0);
     let height = (native_h * factor).round().max(1.0);
-    if width > MAX_DIMENSION as f64 || height > MAX_DIMENSION as f64 {
+    if width > f64::from(MAX_DIMENSION) || height > f64::from(MAX_DIMENSION) {
         return Err(GeometryError::InvalidDimension);
     }
     Ok((width as u32, height as u32))

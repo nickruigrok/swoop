@@ -32,13 +32,14 @@ final class FixtureContentView: NSView {
     let firstSaveButton = NSButton(title: "Save", target: nil, action: nil)
     let secondSaveButton = NSButton(title: "Save", target: nil, action: nil)
     let filtersMenu = NSPopUpButton(frame: .zero, pullsDown: true)
-    let list = FixtureListView()
+    let list: FixtureListView
     let passwordField = NSSecureTextField()
+    let passwordToggle = NSButton(checkboxWithTitle: "Include password field (blocks remote help)", target: nil, action: nil)
     let spinner = NSProgressIndicator()
     let spinnerToggle = NSButton(checkboxWithTitle: "Animate spinner", target: nil, action: nil)
     let delayedTaskButton = NSButton(title: "Run delayed task", target: nil, action: nil)
     let delayedResultLabel = NSTextField(labelWithString: "Idle")
-    let customSurface = CustomSurfaceView()
+    let customSurface = CustomSurfaceView(frame: FixtureLayout.customSurface)
     let hideLabelsToggle = NSButton(checkboxWithTitle: "Hide accessibility labels on custom surface", target: nil, action: nil)
     let changeMarkerButton = NSButton(title: "Change marker", target: nil, action: nil)
     let marker = NSView()
@@ -56,6 +57,7 @@ final class FixtureContentView: NSView {
 
     init(options: FixtureOptions) {
         self.options = options
+        list = FixtureListView(rowCount: options.listRowCount)
         super.init(frame: NSRect(origin: .zero, size: FixtureLayout.contentSize))
         build()
     }
@@ -86,7 +88,11 @@ final class FixtureContentView: NSView {
 
         passwordField.placeholderString = "Password"
         passwordField.setAccessibilityLabel("Password")
-        place(passwordField, FixtureLayout.passwordField, id: "fixture.password")
+        passwordToggle.state = .on
+        passwordToggle.target = self
+        passwordToggle.action = #selector(togglePasswordField)
+        place(passwordToggle, FixtureLayout.passwordToggle, id: "fixture.password.toggle")
+        togglePasswordField()
 
         spinner.style = .spinning
         spinner.isDisplayedWhenStopped = true
@@ -131,6 +137,16 @@ final class FixtureContentView: NSView {
         return colors[count % colors.count].cgColor
     }
 
+    @objc func togglePasswordField() {
+        if passwordToggle.state == .on {
+            place(passwordField, FixtureLayout.passwordField, id: "fixture.password")
+        } else {
+            passwordField.abortEditing()
+            passwordField.stringValue = ""
+            passwordField.removeFromSuperview()
+        }
+    }
+
     @objc func changeMarker() {
         markerCount += 1
         marker.layer?.backgroundColor = Self.markerColor(markerCount)
@@ -172,9 +188,11 @@ final class FixtureContentView: NSView {
 @MainActor
 final class FixtureListView: NSScrollView, NSTableViewDataSource, NSTableViewDelegate {
     let table = NSTableView()
+    let rowCount: Int
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
+    init(rowCount: Int) {
+        self.rowCount = rowCount
+        super.init(frame: .zero)
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("item"))
         column.title = "Items"
         column.width = FixtureLayout.list.width - 20
@@ -196,7 +214,7 @@ final class FixtureListView: NSScrollView, NSTableViewDataSource, NSTableViewDel
         String(format: "Item %03d", row + 1)
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int { FixtureLayout.listRowCount }
+    func numberOfRows(in tableView: NSTableView) -> Int { rowCount }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let identifier = NSUserInterfaceItemIdentifier("cell")
@@ -240,13 +258,21 @@ final class CustomSurfaceView: NSView {
         elements.map { $0.accessibilityLabel() }
     }
 
+    /// The tiles as exposed to Accessibility.
+    var tileElements: [NSAccessibilityElement] { elements }
+
     private func rebuildAccessibilityElements() {
         elements = FixtureLayout.surfaceTiles.map { tile in
             let element = NSAccessibilityElement()
             element.setAccessibilityRole(.button)
             element.setAccessibilityParent(self)
-            element.setAccessibilityFrameInParentSpace(tile.frame)
+            // AX parent space is bottom-up even though this view draws top-down.
+            var frame = tile.frame
+            frame.origin.y = bounds.height - tile.frame.maxY
+            element.setAccessibilityFrameInParentSpace(frame)
             element.setAccessibilityLabel(labelsHidden ? nil : tile.label)
+            // Stated explicitly: controls without AXEnabled are ineligible.
+            element.setAccessibilityEnabled(true)
             return element
         }
         setAccessibilityChildren(elements)

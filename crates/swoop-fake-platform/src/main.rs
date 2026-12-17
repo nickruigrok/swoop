@@ -2,6 +2,8 @@
 //! prints each decision. Offline, deterministic and free of native dependencies.
 //!
 //! Usage: `swoop-replay [--quiet] <trace>...`
+// A command-line tool: its output is the report.
+#![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::process::ExitCode;
 

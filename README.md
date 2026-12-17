@@ -1,23 +1,24 @@
 # Swoop
 
-Swoop is a native macOS menu-bar app that shows which parts of a selected window change. Its portable Rust engine decides which updates matter, even when the consumer processing them falls behind.
+Swoop is a lightweight, native macOS menu-bar assistant for working in one selected window. Swift handles the Mac interface and system services. A portable Rust engine interprets requests, chooses targets and checks whether an action is allowed.
 
-**Early development.** The current build is a developer preview of the observation engine. The goal is a desktop assistant that follows typed or spoken instructions under your control. This build cannot take actions, listen or contact a model.
+**Developer preview.** Start with Guide in the included fixture. Native actions, speech, screen capture and provider connections have offline tests. Live validation and release qualification are pending.
 
 ## What works today
 
 - **Menu-bar app** with Start, Settings and Quit. Launch requests no permissions and does not use the microphone, capture the screen or open network connections.
 - **Window selection.** The window that was frontmost before Swoop opened is preselected. You always confirm the target. Swoop excludes its own windows.
-- **Session panel** with Guide mode, the default. Act mode stays unavailable until physical takeover detection exists. Stop is always available.
+- **Session panel** with Guide mode, the default. Guide highlights a matching control. Act requires Accessibility and reliable input observation. It can focus, scroll one step, open a supported menu or insert your text after approval. Stop is always available.
+- **Push to talk.** Choose Enable Voice to grant microphone and speech access. Hold the panel button or set a talk shortcut in Settings. Recognition requires on-device support. Typing remains available if recognition is unavailable.
 - **Visual diagnostics** for developers. Captures only the selected window and outlines changed regions over it. It also shows observation decisions, suppressed updates, frame age, retained buffers and memory. You can slow down a simulated consumer to confirm that skipped frames lose no changes, and release the capture to see it stop after 500 ms.
-- **Portable decision engine** written in Rust with no dependencies outside the standard library. It covers changed-region accumulation, motion classification, capture lifecycle and geometry transforms. A small versioned C ABI connects it to Swift. CI targets macOS, Linux and Windows for the core tests and synthetic traces. The native app currently targets macOS only.
+- **Portable decision engine** written in Rust with no dependencies outside the standard library. It covers changed-region accumulation, motion classification, capture lifecycle geometry transforms and command policy. A small versioned C ABI connects it to Swift. CI targets macOS, Linux and Windows for the core tests and synthetic traces. The native app currently targets macOS only.
 - **Fixture app.** A deterministic test window with a search field, two identically labeled buttons, a Filters menu, a scrolling list, a secure field, a spinner, a delayed result and a custom-drawn surface whose accessibility labels can be hidden.
 
 ## Principles
 
 - **One window, explicit scope.** Swoop observes only the window you select and never silently widens to a display.
-- **Local first.** The current build needs no account or network. Remote assistance will be a separate opt-in with a preview of what is sent.
-- **You stay in control.** Guide is the default. Actions will be validated, verified and stopped immediately by physical input.
+- **Local first.** The current build needs no account or network. Remote assistance requires a verified model and session consent. Images require separate opt-in and approval for each transfer.
+- **You stay in control.** Guide is the default. Swoop rechecks targets before acting and looks for evidence afterward. Physical takeover cancels pending actions. It cannot undo a native operation already submitted.
 - **Nothing kept.** No screen content, audio, transcripts or typed text in logs or history. No analytics, update checks or launch at login.
 
 ## Requirements
@@ -41,12 +42,23 @@ make run-fixture   # open the deterministic test window
 
 Xcode users can open `apps/macos/Swoop.xcodeproj` and run the **Swoop** or **SwoopFixture** scheme. The first build compiles the Rust core automatically.
 
+### Try Guide first
+
+1. Select **Start** from the menu bar and confirm the Swoop Fixture window.
+2. Keep **Guide** selected. Enable Accessibility for Swoop if needed.
+3. Enter `show me the search field`. Check that Swoop highlights the field without changing its contents. Try `scroll down` to see the direction and target.
+4. Choose **Stop** to end the session.
+
+### Optional model connections
+
+Open Settings to configure an eligible ChatGPT plan or a separately billed OpenAI API key. Pick a model or enter its ID, then run its capability test. This contacts the provider and can consume quota or incur charges. Test image support separately if needed. Switching models clears consent. Swoop never switches billing sources automatically.
+
 ### Try the observation demo
 
 1. Run `make run-fixture` and `make run`.
 2. Choose **Start** from the Swoop menu-bar item and select the **Swoop Fixture** window.
 3. In the session panel, choose **Allow Screen Recording…**. Grant access in System Settings, then quit and reopen Swoop. macOS asks only once. Swoop never asks at launch.
-4. Choose **Start Visual Diagnostics**. Type in the fixture's search field, open the Filters menu, scroll the list and resize the window. Orange outlines show the changed regions of each observation.
+4. Expand **Visual diagnostics (developer)** and choose **Start Visual Diagnostics**. Type in the fixture's search field, open the Filters menu, scroll the list and resize the window. Orange outlines show the changed regions of each observation.
 5. Set **Consumer delay** to 1,000 ms and turn on the fixture's **Change marker every 500 ms**. Intermediate frames are skipped, but every change appears in the next observation.
 6. Turn off **Hold capture** to see the stream stop after 500 ms. Choose **Stop** to end the session and release all buffers.
 
@@ -61,26 +73,27 @@ Xcode users can open `apps/macos/Swoop.xcodeproj` and run the **Swoop** or **Swo
 | `make test-macos` | Run Swift unit tests (fake capture, no permissions) and hosted fixture tests |
 | `make replay` | Print the engine's decisions for every trace in `fixtures/observation` |
 | `make bench` | Measure release bundle sizes and idle memory, Swift-only shell versus Swoop with the Rust core |
+| `make qualify` | Run the macOS qualification smoke test. Use `QUALIFY_STEPS=stress` for synthetic checks without launching the app. |
 | `make package` | Build a local release archive in `dist/` and check it contains no fixture or secrets. Nothing is published |
 | `make project` | Regenerate the Xcode project from `apps/macos/project.yml` |
 
-There are no permission-based integration tests yet, so there is no `make test-integration`. They will arrive with Accessibility work in M2.
+The live integration harness runs separately against a freshly launched fixture. `make test-integration` skips unless explicitly enabled. It never requests permissions.
 
 ## Architecture
 
 ```text
 Swift menu bar, session panel, settings and overlay          apps/macos/Swoop
                  |
-Swift services: window catalog, capture, coordinator          apps/macos/SwoopKit
+Swift services: capture, Accessibility, voice, providers          apps/macos/SwoopKit
                  |  one actor owns each engine instance
                  |
-        narrow, versioned C ABI                                crates/swoop-core/include/swoop.h
+        narrow, versioned C ABI                                crates/swoop-core/include/
                  |
 Rust decision engine: scope, capture lifecycle,               crates/swoop-core
-changed regions, motion, transforms
+changed regions, transforms, command policy, verification
 ```
 
-Swift owns OS objects, permissions, capture, timers and buffer lifetimes. Rust makes deterministic decisions from typed events and injected monotonic time. It never performs I/O, holds platform objects or calls back into Swift. Pixels never cross the boundary, only metadata. The engine contains no operating-system branches, so future Windows and Linux clients can reuse it unchanged.
+Swift owns OS objects, permissions, capture, timers and buffer lifetimes. Rust makes deterministic decisions from typed events and injected monotonic time. It never performs I/O, holds platform objects or calls back into Swift. The core receives observation metadata, request text and selected element facts. Pixels, audio and account credentials stay in Swift. The engine contains no operating-system branches, so future Windows and Linux clients can reuse it unchanged.
 
 ```text
 Cargo.toml, Cargo.lock           Rust workspace

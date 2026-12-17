@@ -4,7 +4,9 @@ import CoreGraphics
 /// points with a top-left origin (the content view is flipped). Add the title
 /// bar height to convert to window-local points.
 enum FixtureLayout {
-    static let layoutVersion = 1
+    /// v2: the list holds 40 rows by default (still scrollable), so one
+    /// bounded Accessibility query sees the whole window.
+    static let layoutVersion = 2
     static let contentSize = CGSize(width: 900, height: 640)
 
     static let searchField = CGRect(x: 20, y: 20, width: 360, height: 28)
@@ -13,10 +15,18 @@ enum FixtureLayout {
     static let filtersMenu = CGRect(x: 620, y: 20, width: 140, height: 28)
 
     static let list = CGRect(x: 20, y: 70, width: 360, height: 400)
-    static let listRowCount = 200
+    /// Default rows: more than the list shows, few enough that a 200-node
+    /// Accessibility query covers the whole window.
+    static let listRowCount = 40
+    /// Rows for the stress case (`--list-rows 200`), which exhausts the
+    /// Accessibility query budget on purpose.
+    static let stressListRowCount = 200
+    /// Accepted range for `--list-rows`.
+    static let listRowRange = 1...1000
     static let listRowHeight: CGFloat = 24
 
     static let passwordField = CGRect(x: 400, y: 70, width: 210, height: 24)
+    static let passwordToggle = CGRect(x: 400, y: 424, width: 360, height: 24)
     static let spinner = CGRect(x: 620, y: 66, width: 32, height: 32)
     static let spinnerToggle = CGRect(x: 660, y: 70, width: 220, height: 24)
 

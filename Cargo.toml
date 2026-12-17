@@ -11,11 +11,28 @@ rust-version = "1.88"
 publish = false
 
 [workspace.lints.rust]
+# Allowed only per module for the C ABI, each unsafe block with a
+# `// SAFETY:` comment.
+unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
 
 [workspace.lints.clippy]
-undocumented_unsafe_blocks = "warn"
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+# Allowed in tests (clippy.toml).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+# Only the swoop-replay binary prints.
+print_stdout = "deny"
+print_stderr = "deny"
+undocumented_unsafe_blocks = "deny"
 
 # The static library is linked into the macOS app. Keep release builds small
 # and deterministic; panics are caught at the C ABI boundary, so unwinding

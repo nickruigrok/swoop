@@ -30,6 +30,20 @@
             buildForAnalyzing = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
+               BlueprintIdentifier = "785B8338971443F1941B8D3C"
+               BuildableName = "SwoopAppTests.xctest"
+               BlueprintName = "SwoopAppTests"
+               ReferencedContainer = "container:Swoop.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "NO"
+            buildForProfiling = "NO"
+            buildForArchiving = "NO"
+            buildForAnalyzing = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
                BlueprintIdentifier = "418595853B8F335655C08F23"
                BuildableName = "SwoopKitTests.xctest"
                BlueprintName = "SwoopKitTests"
@@ -62,6 +76,17 @@
                BlueprintIdentifier = "418595853B8F335655C08F23"
                BuildableName = "SwoopKitTests.xctest"
                BlueprintName = "SwoopKitTests"
+               ReferencedContainer = "container:Swoop.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "785B8338971443F1941B8D3C"
+               BuildableName = "SwoopAppTests.xctest"
+               BlueprintName = "SwoopAppTests"
                ReferencedContainer = "container:Swoop.xcodeproj">
             </BuildableReference>
          </TestableReference>

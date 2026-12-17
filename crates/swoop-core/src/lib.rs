@@ -6,16 +6,17 @@
 //! the host. A platform adapter submits events, performs the effects the
 //! engine requests and reports results.
 //!
-//! This first slice covers observation: scope identity, capture lifecycle with
+//! The observation engine covers scope identity, capture lifecycle with
 //! release-on-idle, changed-region accumulation per consumer, motion
 //! classification and geometry transforms. The C ABI in [`ffi`] exposes the
-//! same API to the macOS app; Rust callers use [`Engine`] directly.
+//! same API to the macOS app. [`commands`] owns intent resolution and action policy.
 //!
 //! An [`Engine`] is not thread-safe through the C ABI. Exactly one serialized
 //! owner (on macOS, one Swift actor) may call into a given instance.
 
 pub mod capabilities;
 pub mod capture;
+pub mod commands;
 pub mod ffi;
 pub mod geometry;
 pub mod observation;
@@ -35,6 +36,12 @@ pub use session::{EndReason, ScopeSpec};
 
 use capture::CaptureLease;
 use observation::{MAX_DAMAGE_INPUT, Observer};
+
+/// Converts a count or length bounded by validation for a `u32` field,
+/// saturating instead of wrapping.
+pub(crate) fn saturating_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
 
 /// Version of the C ABI in `include/swoop.h`. Bump on any layout or semantic change.
 pub const ABI_VERSION: u32 = 4;
@@ -72,7 +79,7 @@ impl From<GeometryError> for EngineError {
     }
 }
 
-/// Engine configuration. Defaults follow the implementation plan.
+/// Engine configuration.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EngineConfig {
     pub release_grace_ns: u64,
@@ -105,6 +112,7 @@ impl Default for Engine {
 }
 
 impl Engine {
+    #[must_use]
     pub fn new(config: EngineConfig) -> Self {
         Self {
             capabilities: Capabilities::default(),
@@ -125,6 +133,7 @@ impl Engine {
         Ok(())
     }
 
+    #[must_use]
     pub fn capabilities(&self) -> Capabilities {
         self.capabilities
     }
@@ -133,6 +142,10 @@ impl Engine {
     /// scope whether or not the stream runs: the selected target can no longer
     /// be trusted. Losing capture while the stream runs breaks the scope
     /// guarantee, so the scope ends and the stream stops.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::InvalidArgument`] if `now_ns` precedes an earlier call.
     pub fn set_capabilities(
         &mut self,
         capabilities: Capabilities,
@@ -150,20 +163,29 @@ impl Engine {
         self.poll(now_ns)
     }
 
+    #[must_use]
     pub fn scope(&self) -> Option<&ScopeSpec> {
         self.scope.as_ref()
     }
 
+    #[must_use]
     pub fn stats(&self) -> ObservationStats {
         self.observer.stats
     }
 
+    #[must_use]
     pub fn motion_state(&self) -> MotionState {
         self.observer.motion_state()
     }
 
     /// Starts a new scope. An existing scope ends first; the returned update
     /// stops its stream if one was running.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::InvalidArgument`] for a zero session or target ID or a
+    /// clock that moved backwards, and [`EngineError::Geometry`] for an invalid
+    /// transform.
     pub fn begin_scope(
         &mut self,
         spec: ScopeSpec,
@@ -183,6 +205,12 @@ impl Engine {
 
     /// Records a new geometry revision (move, resize, scale or display change).
     /// Baselines, outstanding observations and the previous transform are invalidated.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::InvalidState`] without a scope, [`EngineError::Geometry`]
+    /// for an invalid transform, and [`EngineError::InvalidArgument`] if the
+    /// revision does not increase or the clock moved backwards.
     pub fn update_geometry(
         &mut self,
         geometry_revision: u64,
@@ -211,6 +239,10 @@ impl Engine {
     }
 
     /// Ends the scope immediately: stops capture and invalidates every ticket.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::InvalidArgument`] if `now_ns` precedes an earlier call.
     pub fn end_scope(
         &mut self,
         _reason: EndReason,
@@ -230,6 +262,12 @@ impl Engine {
     /// Attaches `consumer` and starts capture if needed. If the release grace
     /// period already expired, the old stream is restarted
     /// ([`CaptureCommand::Restart`]) and consumers need a fresh full observation.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::InvalidState`] without a scope,
+    /// [`EngineError::Unavailable`] without capture capabilities, and
+    /// [`EngineError::InvalidArgument`] if the clock moved backwards.
     pub fn acquire_capture(
         &mut self,
         consumer: Consumer,
@@ -254,6 +292,10 @@ impl Engine {
     }
 
     /// Detaches `consumer`. When no consumer remains the stream stops after the grace period.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::InvalidArgument`] if `now_ns` precedes an earlier call.
     pub fn release_capture(
         &mut self,
         consumer: Consumer,
@@ -274,6 +316,10 @@ impl Engine {
     }
 
     /// Processes expired deadlines.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::InvalidArgument`] if `now_ns` precedes an earlier call.
     pub fn poll(&mut self, now_ns: u64) -> Result<CaptureUpdate, EngineError> {
         self.advance_clock(now_ns)?;
         let update = self.lease.poll(now_ns);
@@ -284,6 +330,12 @@ impl Engine {
     }
 
     /// Records one captured sample's metadata.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::InvalidArgument`] for too many damage rectangles or a
+    /// frame from a newer geometry revision than the scope, and
+    /// [`EngineError::Geometry`] for an invalid rectangle or frame size.
     pub fn submit_frame(
         &mut self,
         frame: &FrameInfo,
@@ -335,6 +387,11 @@ impl Engine {
 
     /// Returns the next observation for `consumer`. A `Regions` or `Full`
     /// observation must be acknowledged before another is delivered.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::InvalidState`] without a scope, and
+    /// [`EngineError::InvalidArgument`] if the clock moved backwards.
     pub fn take_observation(
         &mut self,
         consumer: Consumer,
@@ -361,6 +418,12 @@ impl Engine {
 
     /// Maps a pixel rectangle to window points using the transform of exactly
     /// `geometry_revision`. Any other revision is stale.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::InvalidState`] without a scope, [`EngineError::Stale`]
+    /// for any other revision, and [`EngineError::Geometry`] if the rectangle
+    /// is invalid or outside the content.
     pub fn map_pixel_rect(
         &self,
         geometry_revision: u64,
@@ -376,10 +439,12 @@ impl Engine {
         Ok(scope.transform.pixel_rect_to_window(rect)?)
     }
 
+    #[must_use]
     pub fn is_capturing(&self) -> bool {
         self.lease.is_running()
     }
 
+    #[must_use]
     pub fn is_attached(&self, consumer: Consumer) -> bool {
         self.observer.is_attached(consumer)
     }

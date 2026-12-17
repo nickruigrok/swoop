@@ -70,3 +70,69 @@ final class RegionOverlayView: NSView {
         }
     }
 }
+
+/// A click-through, non-activating outline around the element a command
+/// points at. Like the diagnostics overlay it ignores the pointer, never
+/// becomes key and is excluded from screen capture, so it never appears in
+/// an image of the selected window. The panel shows the same target as text.
+@MainActor
+final class TargetHighlightOverlay {
+    private let window: NSWindow
+    private let view = TargetHighlightView()
+
+    init() {
+        window = NSWindow(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.ignoresMouseEvents = true
+        window.level = .floating
+        window.sharingType = .none
+        window.isReleasedWhenClosed = false
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        window.contentView = view
+        window.setAccessibilityElement(false)
+    }
+
+    /// Shows `highlight`, or hides the outline when it is nil or text-only.
+    func show(_ highlight: CommandHighlight?) {
+        guard let highlight, highlight.canDraw, let primaryHeight = NSScreen.screens.first?.frame.height else {
+            window.orderOut(nil)
+            return
+        }
+        let frame = ScreenCoordinates.appKitRect(fromGlobal: highlight.windowFrame, primaryDisplayHeight: primaryHeight)
+        window.setFrame(frame, display: false)
+        view.target = highlight.bounds
+        view.isEstimate = highlight.isVisualEstimate || highlight.isTentative
+        window.orderFrontRegardless()
+    }
+
+    func close() {
+        window.orderOut(nil)
+        window.close()
+    }
+}
+
+/// Draws one outline in window-local points (flipped, top-left origin).
+final class TargetHighlightView: NSView {
+    var target: CGRect = .zero {
+        didSet { needsDisplay = true }
+    }
+    /// A dashed outline marks estimates and partial matches.
+    var isEstimate = false {
+        didSet { needsDisplay = true }
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !target.isEmpty else { return }
+        let outline = NSBezierPath(roundedRect: target.insetBy(dx: -3, dy: -3), xRadius: 5, yRadius: 5)
+        outline.lineWidth = 3
+        if isEstimate { outline.setLineDash([6, 4], count: 2, phase: 0) }
+        NSColor.controlAccentColor.withAlphaComponent(0.15).setFill()
+        outline.fill()
+        NSColor.controlAccentColor.setStroke()
+        outline.stroke()
+    }
+}

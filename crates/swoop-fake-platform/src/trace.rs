@@ -30,8 +30,8 @@ use std::fmt;
 use swoop_core::observation::DamageSet;
 use swoop_core::{
     AckResult, CaptureCommand, CaptureUpdate, ConsumeOutcome, Consumer, DamageKind, EndReason,
-    EngineError, FrameDisposition, FrameStatus, FullReason, MotionState, ObservationKind,
-    ObservationTransform, PixelRect,
+    EngineError, FrameDisposition, FrameStatus, FullReason, MotionState, Observation,
+    ObservationKind, ObservationTransform, PixelRect,
 };
 
 use crate::{Delivery, FakePlatform, SyntheticEnvironment, SyntheticFrame};
@@ -199,8 +199,8 @@ fn parse_transform(line: &Line<'_>) -> Result<ObservationTransform, TraceError> 
         image_width,
         image_height,
         content,
-        window_width: ww as f64,
-        window_height: wh as f64,
+        window_width: f64::from(ww),
+        window_height: f64::from(wh),
         window_origin_x: ox,
         window_origin_y: oy,
     })
@@ -262,12 +262,19 @@ fn engine_error(line: &Line<'_>, error: EngineError) -> TraceError {
 }
 
 /// Parses and replays a trace against a fresh [`FakePlatform`].
+///
+/// # Errors
+///
+/// A [`TraceError`] for the first line that does not parse, that the engine
+/// rejects or whose expectation does not hold.
 pub fn replay(source: &str) -> Result<ReplayReport, TraceError> {
-    let mut platform = FakePlatform::new(SyntheticEnvironment::AllCapabilities);
-    let mut report = ReplayReport::default();
-    let mut last_ticket: HashMap<u32, u64> = HashMap::new();
-    let mut now = 0u64;
-
+    let mut replayer = Replayer {
+        platform: FakePlatform::new(SyntheticEnvironment::AllCapabilities)
+            .map_err(|e| err(0, format!("engine error: {e}")))?,
+        report: ReplayReport::default(),
+        last_ticket: HashMap::new(),
+        now: 0,
+    };
     for (index, raw) in source.lines().enumerate() {
         let text = raw.split('#').next().unwrap_or_default().trim();
         if text.is_empty() {
@@ -275,309 +282,397 @@ pub fn replay(source: &str) -> Result<ReplayReport, TraceError> {
         }
         let line = Line::parse(index + 1, text)?;
         if line.get("at").is_some() {
-            now = line.time()?;
+            replayer.now = line.time()?;
         }
-        let checks = &mut report.checks;
+        if let Some(entry) = replayer.step(&line)? {
+            let millis = log_millis(replayer.now);
+            replayer
+                .report
+                .log
+                .push(format!("{millis:>8.1} ms  {entry}"));
+        }
+    }
+    Ok(replayer.report)
+}
+
+/// Nanoseconds as milliseconds for the log.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a log timestamp, shown to a tenth of a millisecond"
+)]
+fn log_millis(now: u64) -> f64 {
+    now as f64 / 1e6
+}
+
+/// Replay state: the fake platform, the trace clock and each consumer's
+/// last ticket.
+struct Replayer {
+    platform: FakePlatform,
+    report: ReplayReport,
+    last_ticket: HashMap<u32, u64>,
+    now: u64,
+}
+
+impl Replayer {
+    /// Runs one line. Returns its log entry, or `None` if it logged itself.
+    fn step(&mut self, line: &Line<'_>) -> Result<Option<String>, TraceError> {
         let entry = match line.command {
-            "environment" => {
-                let name = line.positional.unwrap_or_default();
-                let env = SyntheticEnvironment::parse(name)
-                    .ok_or_else(|| line.fail(format!("unknown environment `{name}`")))?;
-                let update = platform
-                    .set_environment(env, now)
-                    .map_err(|e| engine_error(&line, e))?;
-                check_update(&line, &update, checks)?;
-                format!("environment {name} -> {}", command_name(update.command))
-            }
-            "scope" => {
-                let target: u64 = line
-                    .require("target")?
-                    .parse()
-                    .map_err(|_| line.fail("invalid target"))?;
-                let transform = parse_transform(&line)?;
-                let update = platform
-                    .select_target(target, transform, now)
-                    .map_err(|e| engine_error(&line, e))?;
-                check_update(&line, &update, checks)?;
-                format!("scope target={target} -> {}", command_name(update.command))
-            }
+            "environment" => self.environment(line)?,
+            "scope" => self.scope(line)?,
             "geometry" => {
-                let transform = parse_transform(&line)?;
-                platform
-                    .change_geometry(transform, now)
-                    .map_err(|e| engine_error(&line, e))?;
-                format!("geometry -> revision {}", platform.geometry_revision())
+                let transform = parse_transform(line)?;
+                self.platform
+                    .change_geometry(transform, self.now)
+                    .map_err(|e| engine_error(line, e))?;
+                format!("geometry -> revision {}", self.platform.geometry_revision())
             }
-            "acquire" | "release" => {
-                let consumer = line.consumer()?;
-                let result = if line.command == "acquire" {
-                    platform.acquire(consumer, now)
-                } else {
-                    platform.release(consumer, now)
-                };
-                match result {
-                    Ok(update) => {
-                        check_update(&line, &update, checks)?;
-                        format!(
-                            "{} {:?} -> {}",
-                            line.command,
-                            consumer,
-                            command_name(update.command)
-                        )
-                    }
-                    Err(EngineError::Unavailable) if line.get("expect") == Some("unavailable") => {
-                        *checks += 1;
-                        format!("{} {:?} -> unavailable", line.command, consumer)
-                    }
-                    Err(error) => return Err(engine_error(&line, error)),
-                }
-            }
+            "acquire" | "release" => self.acquire_or_release(line)?,
             "poll" => {
-                let update = platform.poll(now).map_err(|e| engine_error(&line, e))?;
-                check_update(&line, &update, checks)?;
+                let update = self
+                    .platform
+                    .poll(self.now)
+                    .map_err(|e| engine_error(line, e))?;
+                check_update(line, &update, &mut self.report.checks)?;
                 format!("poll -> {}", command_name(update.command))
             }
-            "frame" => {
-                let status = match line.get("status").unwrap_or("complete") {
-                    "complete" => FrameStatus::Complete,
-                    "idle" => FrameStatus::Idle,
-                    "blank" => FrameStatus::Blank,
-                    "suspended" => FrameStatus::Suspended,
-                    "started" => FrameStatus::Started,
-                    "stopped" => FrameStatus::Stopped,
-                    other => return Err(line.fail(format!("unknown status `{other}`"))),
-                };
-                let (damage, rects) = match line.get("damage").unwrap_or("none") {
-                    "none" => (DamageKind::Known, Vec::new()),
-                    "unknown" => (DamageKind::Unknown, Vec::new()),
-                    "full" => (DamageKind::Full, Vec::new()),
-                    value => (
-                        DamageKind::Known,
-                        parse_rects(value).map_err(|m| line.fail(m))?,
-                    ),
-                };
-                let frame = SyntheticFrame {
-                    time_ns: now,
-                    status,
-                    damage,
-                    rects,
-                    lost_before: line
-                        .get("lost")
-                        .map_or(Ok(0), |v| v.parse().map_err(|_| line.fail("invalid lost")))?,
-                    pixel_size: line
-                        .get("size")
-                        .map(|v| parse_size(v).map_err(|m| line.fail(m)))
-                        .transpose()?,
-                    old_revision: line.get("revision") == Some("old"),
-                };
-                let delivery = platform
-                    .deliver(&frame)
-                    .map_err(|e| engine_error(&line, e))?;
-                let (actual, motion) = match delivery {
-                    Delivery::NotCaptured => ("not-captured", None),
-                    Delivery::Decided(decision) => (
-                        match decision.disposition {
-                            FrameDisposition::Accepted => "accepted",
-                            FrameDisposition::Unchanged => "unchanged",
-                            FrameDisposition::Idle => "idle",
-                            FrameDisposition::Discontinuity => "discontinuity",
-                            FrameDisposition::Stale => "stale",
-                        },
-                        Some(decision.motion),
-                    ),
-                };
-                if let Some(expected) = line.get("expect") {
-                    *checks += 1;
-                    if expected != actual {
-                        return Err(line.fail(format!("expected frame {expected}, got {actual}")));
-                    }
-                }
-                if let Some(expected) = line.get("motion") {
-                    *checks += 1;
-                    let actual_motion = match motion {
-                        Some(MotionState::Moving) => "moving",
-                        Some(MotionState::Still) => "still",
-                        None => "none",
-                    };
-                    if expected != actual_motion {
-                        return Err(
-                            line.fail(format!("expected motion {expected}, got {actual_motion}"))
-                        );
-                    }
-                }
-                format!("frame {:?} -> {actual}", frame.status)
-            }
-            "take" => {
-                let consumer = line.consumer()?;
-                let expected = line.require("expect")?;
-                let observation = match platform.take(consumer, now) {
-                    Ok(observation) => observation,
-                    Err(_) if expected == "error" => {
-                        *checks += 1;
-                        report.log.push(format!("take {consumer:?} -> error"));
-                        continue;
-                    }
-                    Err(error) => return Err(engine_error(&line, error)),
-                };
-                let actual = match observation.kind {
-                    ObservationKind::NothingAvailable => "nothing",
-                    ObservationKind::Unchanged => "unchanged",
-                    ObservationKind::Regions => "regions",
-                    ObservationKind::Full => "full",
-                    ObservationKind::Busy => "busy",
-                    ObservationKind::Deferred => "deferred",
-                    ObservationKind::Detached => "detached",
-                };
-                *checks += 1;
-                if expected != actual {
-                    return Err(line.fail(format!(
-                        "expected {expected}, got {actual} ({observation:?})"
-                    )));
-                }
-                if let Some(reason) = line.get("reason") {
-                    *checks += 1;
-                    let actual = match observation.full_reason {
-                        FullReason::None => "none",
-                        FullReason::Baseline => "baseline",
-                        FullReason::ManyChanges => "many",
-                        FullReason::UnknownDamage => "unknown",
-                        FullReason::Discontinuity => "discontinuity",
-                        FullReason::GeometryChanged => "geometry",
-                    };
-                    if reason != actual {
-                        return Err(line.fail(format!("expected reason {reason}, got {actual}")));
-                    }
-                }
-                count(&line, "regions", observation.regions.len() as u64, checks)?;
-                count(&line, "frame", observation.frame_sequence, checks)?;
-                if let Some(value) = line.get("retry") {
-                    *checks += 1;
-                    let expected = parse_time(value).map_err(|m| line.fail(m))?;
-                    if observation.retry_at_ns != Some(expected) {
-                        return Err(line.fail(format!(
-                            "expected retry at {expected}, got {:?}",
-                            observation.retry_at_ns
-                        )));
-                    }
-                }
-                if let Some(value) = line.get("covers") {
-                    let mut delivered = DamageSet::new();
-                    observation.regions.iter().for_each(|r| delivered.add(*r));
-                    for rect in parse_rects(value).map_err(|m| line.fail(m))? {
-                        *checks += 1;
-                        if !delivered.covers(&rect) {
-                            return Err(line.fail(format!(
-                                "{rect:?} not covered by {:?}",
-                                observation.regions
-                            )));
-                        }
-                    }
-                }
-                if let Some(value) = line.get("exact") {
-                    *checks += 1;
-                    let mut expected = parse_rects(value).map_err(|m| line.fail(m))?;
-                    let mut actual = observation.regions.clone();
-                    expected.sort_by_key(|r| (r.y, r.x, r.width, r.height));
-                    actual.sort_by_key(|r| (r.y, r.x, r.width, r.height));
-                    if expected != actual {
-                        return Err(
-                            line.fail(format!("expected regions {expected:?}, got {actual:?}"))
-                        );
-                    }
-                }
-                if observation.ticket != 0 {
-                    last_ticket.insert(consumer as u32, observation.ticket);
-                }
-                format!(
-                    "take {consumer:?} -> {actual} frame={} regions={} reason={:?}",
-                    observation.frame_sequence,
-                    observation.regions.len(),
-                    observation.full_reason
-                )
-            }
-            "ack" => {
-                let consumer = line.consumer()?;
-                let outcome = match line.require("outcome")? {
-                    "processed" => ConsumeOutcome::Processed,
-                    "failed" => ConsumeOutcome::Failed,
-                    other => return Err(line.fail(format!("unknown outcome `{other}`"))),
-                };
-                let ticket = match line.get("ticket").unwrap_or("last") {
-                    "last" => last_ticket.get(&(consumer as u32)).copied().unwrap_or(0),
-                    value => value.parse().map_err(|_| line.fail("invalid ticket"))?,
-                };
-                let result = platform.acknowledge(consumer, ticket, outcome);
-                let actual = match result {
-                    AckResult::Accepted => "accepted",
-                    AckResult::Requeued => "requeued",
-                    AckResult::Ignored => "ignored",
-                };
-                *checks += 1;
-                let expected = line.require("expect")?;
-                if expected != actual {
-                    return Err(line.fail(format!("expected ack {expected}, got {actual}")));
-                }
-                format!("ack {consumer:?} ticket={ticket} -> {actual}")
-            }
-            "end" => {
-                let reason = match line.get("reason").unwrap_or("user") {
-                    "user" => EndReason::UserStop,
-                    "target-lost" => EndReason::TargetLost,
-                    "capture-lost" => EndReason::CaptureLost,
-                    "permission" => EndReason::PermissionRevoked,
-                    "locked" => EndReason::ScreenLocked,
-                    "quit" => EndReason::Quit,
-                    "sleep" => EndReason::SystemSleep,
-                    other => return Err(line.fail(format!("unknown reason `{other}`"))),
-                };
-                let update = platform
-                    .end(reason, now)
-                    .map_err(|e| engine_error(&line, e))?;
-                check_update(&line, &update, checks)?;
-                format!("end {reason:?} -> {}", command_name(update.command))
-            }
-            "map" => {
-                let rect = parse_rect(line.require("rect")?).map_err(|m| line.fail(m))?;
-                let revision = match line.get("revision").unwrap_or("current") {
-                    "current" => platform.geometry_revision(),
-                    value => value.parse().map_err(|_| line.fail("invalid revision"))?,
-                };
-                let expected = line.require("expect")?;
-                *checks += 1;
-                let actual = match platform.map(revision, &rect) {
-                    Ok(r) => format!("{},{},{}x{}", r.x, r.y, r.width, r.height),
-                    Err(EngineError::Stale) => "stale".to_owned(),
-                    Err(_) => "error".to_owned(),
-                };
-                if expected != actual {
-                    return Err(line.fail(format!("expected map {expected}, got {actual}")));
-                }
-                format!("map {rect:?} r{revision} -> {actual}")
-            }
+            "frame" => self.frame(line)?,
+            "take" => return self.take(line),
+            "ack" => self.ack(line)?,
+            "end" => self.end(line)?,
+            "map" => self.map(line)?,
             "counters" => {
-                let c = platform.counters;
-                count(&line, "starts", c.capture_starts, checks)?;
-                count(&line, "stops", c.capture_stops, checks)?;
-                count(&line, "delivered", c.frames_delivered, checks)?;
-                count(&line, "not-captured", c.frames_not_captured, checks)?;
+                let c = self.platform.counters;
+                let checks = &mut self.report.checks;
+                count(line, "starts", c.capture_starts, checks)?;
+                count(line, "stops", c.capture_stops, checks)?;
+                count(line, "delivered", c.frames_delivered, checks)?;
+                count(line, "not-captured", c.frames_not_captured, checks)?;
                 format!("counters {c:?}")
             }
             "stats" => {
-                let s = platform.engine().stats();
-                count(&line, "delivered", s.observations_delivered, checks)?;
-                count(&line, "unchanged", s.observations_unchanged, checks)?;
-                count(&line, "deferred", s.observations_deferred, checks)?;
-                count(&line, "ignored", s.acknowledgements_ignored, checks)?;
-                count(&line, "stale", s.frames_stale, checks)?;
+                let s = self.platform.engine().stats();
+                let checks = &mut self.report.checks;
+                count(line, "delivered", s.observations_delivered, checks)?;
+                count(line, "unchanged", s.observations_unchanged, checks)?;
+                count(line, "deferred", s.observations_deferred, checks)?;
+                count(line, "ignored", s.acknowledgements_ignored, checks)?;
+                count(line, "stale", s.frames_stale, checks)?;
                 format!("stats {s:?}")
             }
             other => return Err(line.fail(format!("unknown command `{other}`"))),
         };
-        report
-            .log
-            .push(format!("{:>8.1} ms  {entry}", now as f64 / 1e6));
+        Ok(Some(entry))
     }
-    Ok(report)
+
+    fn environment(&mut self, line: &Line<'_>) -> Result<String, TraceError> {
+        let name = line.positional.unwrap_or_default();
+        let env = SyntheticEnvironment::parse(name)
+            .ok_or_else(|| line.fail(format!("unknown environment `{name}`")))?;
+        let update = self
+            .platform
+            .set_environment(env, self.now)
+            .map_err(|e| engine_error(line, e))?;
+        check_update(line, &update, &mut self.report.checks)?;
+        Ok(format!(
+            "environment {name} -> {}",
+            command_name(update.command)
+        ))
+    }
+
+    fn scope(&mut self, line: &Line<'_>) -> Result<String, TraceError> {
+        let target: u64 = line
+            .require("target")?
+            .parse()
+            .map_err(|_| line.fail("invalid target"))?;
+        let transform = parse_transform(line)?;
+        let update = self
+            .platform
+            .select_target(target, transform, self.now)
+            .map_err(|e| engine_error(line, e))?;
+        check_update(line, &update, &mut self.report.checks)?;
+        Ok(format!(
+            "scope target={target} -> {}",
+            command_name(update.command)
+        ))
+    }
+
+    fn acquire_or_release(&mut self, line: &Line<'_>) -> Result<String, TraceError> {
+        let consumer = line.consumer()?;
+        let result = if line.command == "acquire" {
+            self.platform.acquire(consumer, self.now)
+        } else {
+            self.platform.release(consumer, self.now)
+        };
+        match result {
+            Ok(update) => {
+                check_update(line, &update, &mut self.report.checks)?;
+                Ok(format!(
+                    "{} {:?} -> {}",
+                    line.command,
+                    consumer,
+                    command_name(update.command)
+                ))
+            }
+            Err(EngineError::Unavailable) if line.get("expect") == Some("unavailable") => {
+                self.report.checks += 1;
+                Ok(format!("{} {:?} -> unavailable", line.command, consumer))
+            }
+            Err(error) => Err(engine_error(line, error)),
+        }
+    }
+
+    fn frame(&mut self, line: &Line<'_>) -> Result<String, TraceError> {
+        let frame = parse_frame(line, self.now)?;
+        let delivery = self
+            .platform
+            .deliver(&frame)
+            .map_err(|e| engine_error(line, e))?;
+        let (actual, motion) = match delivery {
+            Delivery::NotCaptured => ("not-captured", None),
+            Delivery::Decided(decision) => (
+                match decision.disposition {
+                    FrameDisposition::Accepted => "accepted",
+                    FrameDisposition::Unchanged => "unchanged",
+                    FrameDisposition::Idle => "idle",
+                    FrameDisposition::Discontinuity => "discontinuity",
+                    FrameDisposition::Stale => "stale",
+                },
+                Some(decision.motion),
+            ),
+        };
+        if let Some(expected) = line.get("expect") {
+            self.report.checks += 1;
+            if expected != actual {
+                return Err(line.fail(format!("expected frame {expected}, got {actual}")));
+            }
+        }
+        if let Some(expected) = line.get("motion") {
+            self.report.checks += 1;
+            let actual_motion = match motion {
+                Some(MotionState::Moving) => "moving",
+                Some(MotionState::Still) => "still",
+                None => "none",
+            };
+            if expected != actual_motion {
+                return Err(line.fail(format!("expected motion {expected}, got {actual_motion}")));
+            }
+        }
+        Ok(format!("frame {:?} -> {actual}", frame.status))
+    }
+
+    /// Takes an observation. An expected error logs itself and returns `None`.
+    fn take(&mut self, line: &Line<'_>) -> Result<Option<String>, TraceError> {
+        let consumer = line.consumer()?;
+        let expected = line.require("expect")?;
+        let observation = match self.platform.take(consumer, self.now) {
+            Ok(observation) => observation,
+            Err(_) if expected == "error" => {
+                self.report.checks += 1;
+                self.report.log.push(format!("take {consumer:?} -> error"));
+                return Ok(None);
+            }
+            Err(error) => return Err(engine_error(line, error)),
+        };
+        let actual = check_observation(line, expected, &observation, &mut self.report.checks)?;
+        if observation.ticket != 0 {
+            self.last_ticket.insert(consumer as u32, observation.ticket);
+        }
+        Ok(Some(format!(
+            "take {consumer:?} -> {actual} frame={} regions={} reason={:?}",
+            observation.frame_sequence,
+            observation.regions.len(),
+            observation.full_reason
+        )))
+    }
+
+    fn ack(&mut self, line: &Line<'_>) -> Result<String, TraceError> {
+        let consumer = line.consumer()?;
+        let outcome = match line.require("outcome")? {
+            "processed" => ConsumeOutcome::Processed,
+            "failed" => ConsumeOutcome::Failed,
+            other => return Err(line.fail(format!("unknown outcome `{other}`"))),
+        };
+        let ticket = match line.get("ticket").unwrap_or("last") {
+            "last" => self
+                .last_ticket
+                .get(&(consumer as u32))
+                .copied()
+                .unwrap_or(0),
+            value => value.parse().map_err(|_| line.fail("invalid ticket"))?,
+        };
+        let result = self.platform.acknowledge(consumer, ticket, outcome);
+        let actual = match result {
+            AckResult::Accepted => "accepted",
+            AckResult::Requeued => "requeued",
+            AckResult::Ignored => "ignored",
+        };
+        self.report.checks += 1;
+        let expected = line.require("expect")?;
+        if expected != actual {
+            return Err(line.fail(format!("expected ack {expected}, got {actual}")));
+        }
+        Ok(format!("ack {consumer:?} ticket={ticket} -> {actual}"))
+    }
+
+    fn end(&mut self, line: &Line<'_>) -> Result<String, TraceError> {
+        let reason = match line.get("reason").unwrap_or("user") {
+            "user" => EndReason::UserStop,
+            "target-lost" => EndReason::TargetLost,
+            "capture-lost" => EndReason::CaptureLost,
+            "permission" => EndReason::PermissionRevoked,
+            "locked" => EndReason::ScreenLocked,
+            "quit" => EndReason::Quit,
+            "sleep" => EndReason::SystemSleep,
+            other => return Err(line.fail(format!("unknown reason `{other}`"))),
+        };
+        let update = self
+            .platform
+            .end(reason, self.now)
+            .map_err(|e| engine_error(line, e))?;
+        check_update(line, &update, &mut self.report.checks)?;
+        Ok(format!(
+            "end {reason:?} -> {}",
+            command_name(update.command)
+        ))
+    }
+
+    fn map(&mut self, line: &Line<'_>) -> Result<String, TraceError> {
+        let rect = parse_rect(line.require("rect")?).map_err(|m| line.fail(m))?;
+        let revision = match line.get("revision").unwrap_or("current") {
+            "current" => self.platform.geometry_revision(),
+            value => value.parse().map_err(|_| line.fail("invalid revision"))?,
+        };
+        let expected = line.require("expect")?;
+        self.report.checks += 1;
+        let actual = match self.platform.map(revision, &rect) {
+            Ok(r) => format!("{},{},{}x{}", r.x, r.y, r.width, r.height),
+            Err(EngineError::Stale) => "stale".to_owned(),
+            Err(_) => "error".to_owned(),
+        };
+        if expected != actual {
+            return Err(line.fail(format!("expected map {expected}, got {actual}")));
+        }
+        Ok(format!("map {rect:?} r{revision} -> {actual}"))
+    }
+}
+
+fn parse_frame(line: &Line<'_>, now: u64) -> Result<SyntheticFrame, TraceError> {
+    let status = match line.get("status").unwrap_or("complete") {
+        "complete" => FrameStatus::Complete,
+        "idle" => FrameStatus::Idle,
+        "blank" => FrameStatus::Blank,
+        "suspended" => FrameStatus::Suspended,
+        "started" => FrameStatus::Started,
+        "stopped" => FrameStatus::Stopped,
+        other => return Err(line.fail(format!("unknown status `{other}`"))),
+    };
+    let (damage, rects) = match line.get("damage").unwrap_or("none") {
+        "none" => (DamageKind::Known, Vec::new()),
+        "unknown" => (DamageKind::Unknown, Vec::new()),
+        "full" => (DamageKind::Full, Vec::new()),
+        value => (
+            DamageKind::Known,
+            parse_rects(value).map_err(|m| line.fail(m))?,
+        ),
+    };
+    Ok(SyntheticFrame {
+        time_ns: now,
+        status,
+        damage,
+        rects,
+        lost_before: line
+            .get("lost")
+            .map_or(Ok(0), |v| v.parse().map_err(|_| line.fail("invalid lost")))?,
+        pixel_size: line
+            .get("size")
+            .map(|v| parse_size(v).map_err(|m| line.fail(m)))
+            .transpose()?,
+        old_revision: line.get("revision") == Some("old"),
+    })
+}
+
+/// Checks an observation against the line's expectations. Returns its kind
+/// as written in traces.
+fn check_observation(
+    line: &Line<'_>,
+    expected: &str,
+    observation: &Observation,
+    checks: &mut usize,
+) -> Result<&'static str, TraceError> {
+    let actual = match observation.kind {
+        ObservationKind::NothingAvailable => "nothing",
+        ObservationKind::Unchanged => "unchanged",
+        ObservationKind::Regions => "regions",
+        ObservationKind::Full => "full",
+        ObservationKind::Busy => "busy",
+        ObservationKind::Deferred => "deferred",
+        ObservationKind::Detached => "detached",
+    };
+    *checks += 1;
+    if expected != actual {
+        return Err(line.fail(format!(
+            "expected {expected}, got {actual} ({observation:?})"
+        )));
+    }
+    if let Some(reason) = line.get("reason") {
+        *checks += 1;
+        let actual = match observation.full_reason {
+            FullReason::None => "none",
+            FullReason::Baseline => "baseline",
+            FullReason::ManyChanges => "many",
+            FullReason::UnknownDamage => "unknown",
+            FullReason::Discontinuity => "discontinuity",
+            FullReason::GeometryChanged => "geometry",
+        };
+        if reason != actual {
+            return Err(line.fail(format!("expected reason {reason}, got {actual}")));
+        }
+    }
+    count(line, "regions", observation.regions.len() as u64, checks)?;
+    count(line, "frame", observation.frame_sequence, checks)?;
+    if let Some(value) = line.get("retry") {
+        *checks += 1;
+        let expected = parse_time(value).map_err(|m| line.fail(m))?;
+        if observation.retry_at_ns != Some(expected) {
+            return Err(line.fail(format!(
+                "expected retry at {expected}, got {:?}",
+                observation.retry_at_ns
+            )));
+        }
+    }
+    check_regions(line, &observation.regions, checks)?;
+    Ok(actual)
+}
+
+/// Checks the `covers=` and `exact=` expectations for delivered regions.
+fn check_regions(
+    line: &Line<'_>,
+    regions: &[PixelRect],
+    checks: &mut usize,
+) -> Result<(), TraceError> {
+    if let Some(value) = line.get("covers") {
+        let mut delivered = DamageSet::new();
+        for r in regions {
+            delivered.add(*r);
+        }
+        for rect in parse_rects(value).map_err(|m| line.fail(m))? {
+            *checks += 1;
+            if !delivered.covers(&rect) {
+                return Err(line.fail(format!("{rect:?} not covered by {regions:?}")));
+            }
+        }
+    }
+    if let Some(value) = line.get("exact") {
+        *checks += 1;
+        let mut expected = parse_rects(value).map_err(|m| line.fail(m))?;
+        let mut actual = regions.to_vec();
+        expected.sort_by_key(|r| (r.y, r.x, r.width, r.height));
+        actual.sort_by_key(|r| (r.y, r.x, r.width, r.height));
+        if expected != actual {
+            return Err(line.fail(format!("expected regions {expected:?}, got {actual:?}")));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

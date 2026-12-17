@@ -32,6 +32,7 @@ pub enum EndReason {
 }
 
 impl EndReason {
+    #[must_use]
     pub fn from_raw(raw: u32) -> Option<Self> {
         Some(match raw {
             1 => Self::UserStop,

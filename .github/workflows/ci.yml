@@ -18,13 +18,23 @@ env:
 jobs:
   portable-core:
     name: Portable core (${{ matrix.os }})
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ matrix.os == 'ubuntu-latest' && '0' || '1' }}
+      - name: Check incoming history for internal notes and reports
+        if: matrix.os == 'ubuntu-latest' && github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: scripts/check-history.sh "$BASE" "$HEAD"
       - name: Install the pinned Rust toolchain
         shell: bash
         run: rustup show active-toolchain || rustup toolchain install
@@ -40,14 +50,22 @@ jobs:
         run: cargo run --locked -q -p swoop-fake-platform --bin swoop-replay -- --quiet fixtures/observation/*.trace
       - name: C ABI check
         if: matrix.os == 'ubuntu-latest'
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/abi build
         run: make test-abi
 
   # Share one Apple silicon runner and its Cargo cache across all Mac checks.
   macos-app:
     name: macOS app
-    runs-on: macos-latest
+    runs-on: macos-26
+    env:
+      # Xcode 26.6 repeatedly stalled compiling SwoopKitTests on hosted arm64.
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Show toolchain versions
         run: |
           sw_vers
@@ -61,9 +79,33 @@ jobs:
         run: make test-abi
       - name: Check the Xcode project matches project.yml
         run: |
-          brew install xcodegen
-          make check-project
+          archive="$RUNNER_TEMP/xcodegen.zip"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip --output "$archive"
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $archive" | shasum -a 256 -c -
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          PATH="$RUNNER_TEMP/xcodegen/bin:$PATH" make check-project
       - name: Swift unit and fixture tests
-        run: make test-macos
+        # Compile test files separately to bound each Swift frontend job on hosted runners.
+        run: |
+          # If compilation stalls, report only the primary filenames and elapsed times.
+          (
+            while sleep 120; do
+              ps -axo etime=,comm=,args= -ww | awk '
+                $2 ~ /(^|\/)swift-frontend$/ {
+                  for (i = 3; i < NF; i++) {
+                    if ($i == "-primary-file") {
+                      n = split($(i+1), path, "/")
+                      print "Swift compile", $1, path[n]
+                    }
+                  }
+                }'
+            done
+          ) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          make test-macos SWIFT_TEST_FLAGS="SWIFT_ENABLE_BATCH_MODE=NO -jobs 3"
+      - name: Compile the opt-in harness with live checks disabled
+        run: make check-integration-build
       - name: Release package (local artifact, not uploaded)
         run: make package
