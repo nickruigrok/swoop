@@ -38,9 +38,7 @@ struct CommandRemotePayload: Sendable {
             // A secure (password) field is never described beyond its role:
             // no label, and nothing but a highlight may be proposed for it.
             let secure = element?.isSecure == true
-            let label = secure ? nil : element?.label.flatMap { label in
-                label.count <= ProviderRequestLimits.elementLabelCharacters ? label : nil
-            }
+            let label = element.flatMap(Self.describedLabel)
             var actions = secure ? [.highlight] : element.map { Self.offeredActions($0, focused: focus == .element(id)) } ?? [.highlight]
             let focused = focus == .element(id)
             if mode != nil {
@@ -203,6 +201,35 @@ struct CommandRemotePayload: Sendable {
         }
     }
 
+    /// The element's label exactly as the provider may see it, or nil when it
+    /// is secure, has no label, a blank one, or one the provider would reject
+    /// (too long, or a control or format character). An unusable label is
+    /// left out rather than changed, and never invalidates the whole request.
+    static func describedLabel(_ element: AccessibilityElement) -> String? {
+        guard !element.isSecure, let label = element.label, !label.allSatisfy(\.isWhitespace),
+              ProviderRequestDraft.isDescribableLabel(label) else { return nil }
+        return label
+    }
+
+    /// `focus searchField "Search": verified`, for the model's next request,
+    /// or nil when no summary fits. Role and only the label that was described
+    /// to the model; a label that was left out is left out here too.
+    static func verifiedOutcome(_ action: CommandAction, direction: AccessibilityScrollDirection?,
+                                element: AccessibilityElement?) -> String? {
+        var summary = "\(action)"
+        if let direction { summary += " \(direction)" }
+        summary += " \(roleName(element?.role))"
+        if let label = element.flatMap(describedLabel) {
+            let allowance = max(0, ProviderRequestLimits.priorOutcomeCharacters - summary.count - 16)
+            summary += " \"\(label.prefix(allowance))\""
+        }
+        summary += ": verified"
+        let clean = explanation(summary)
+        guard clean.count <= ProviderRequestLimits.priorOutcomeCharacters,
+              !ProviderRequestDraft.hasControlCharacters(clean) else { return nil }
+        return clean
+    }
+
     /// Operations the element exposes. The core still decides what a proposal may do.
     /// Submitting is offered only for the focused field that lists `AXConfirm`.
     static func offeredActions(_ element: AccessibilityElement, focused: Bool = false) -> Set<ProposalElementAction> {
@@ -210,9 +237,10 @@ struct CommandRemotePayload: Sendable {
         if element.actions.contains(.focus) { actions.insert(.focus) }
         if element.role == .scrollArea, element.actions.contains(.scroll) { actions.insert(.scroll) }
         if element.role == .menuButton, element.actions.contains(.openMenu) { actions.insert(.openMenu) }
-        // Only a labeled button can be pressed: the approval must name it.
-        if element.role == .button, element.actions.contains(.press), !element.isSecure,
-           let label = element.label, !label.allSatisfy(\.isWhitespace) { actions.insert(.press) }
+        // Only a button whose label is described can be pressed: the approval
+        // must name it, and the model must see the same name.
+        if element.role == .button, element.actions.contains(.press),
+           describedLabel(element) != nil { actions.insert(.press) }
         if element.role.isEditable, !element.isSecure, element.actions.contains(.insertText) { actions.insert(.insertUserText) }
         if focused, element.role.isSingleLineField, !element.isSecure, element.isEnabled, element.isVisible,
            element.actions.contains(.confirm) { actions.insert(.confirmField) }

@@ -46,9 +46,14 @@ public struct ObservedInput: Sendable, Equatable {
     /// The source's key filter accepted this key-down (see
     /// ``EventTapInputSource/KeyFilter``). A yes or no only, never key data.
     public var matchesKeyFilter: Bool
+    /// Command, Shift, Option or Control (or Fn, for a function-key talk shortcut) went down (see
+    /// ``EventTapInputSource/keyFacts(_:keyCode:flags:filter:)``). A yes or
+    /// no only. Takeover ignores it: a modifier press cancels like any key.
+    public var isModifierPress: Bool
 
     public init(kind: ObservedInputKind, destination: ObservedInputDestination, provenance: ObservedInputProvenance, isRelease: Bool,
-                uptimeNanoseconds: UInt64, eventUptimeNanoseconds: UInt64? = nil, matchesKeyFilter: Bool = false) {
+                uptimeNanoseconds: UInt64, eventUptimeNanoseconds: UInt64? = nil, matchesKeyFilter: Bool = false,
+                isModifierPress: Bool = false) {
         self.kind = kind
         self.destination = destination
         self.provenance = provenance
@@ -56,6 +61,7 @@ public struct ObservedInput: Sendable, Equatable {
         self.uptimeNanoseconds = uptimeNanoseconds
         self.eventUptimeNanoseconds = eventUptimeNanoseconds
         self.matchesKeyFilter = matchesKeyFilter
+        self.isModifierPress = isModifierPress
     }
 }
 
@@ -74,9 +80,12 @@ public struct RawInputEvent: Sendable, Equatable {
     public var eventUptimeNanoseconds: UInt64?
     /// See ``ObservedInput/matchesKeyFilter``.
     public var matchesKeyFilter: Bool
+    /// See ``ObservedInput/isModifierPress``.
+    public var isModifierPress: Bool
 
     public init(kind: ObservedInputKind, isRelease: Bool = false, targetProcessID: pid_t, sourceProcessID: pid_t, isFromHIDSystem: Bool,
-                uptimeNanoseconds: UInt64, eventUptimeNanoseconds: UInt64? = nil, matchesKeyFilter: Bool = false) {
+                uptimeNanoseconds: UInt64, eventUptimeNanoseconds: UInt64? = nil, matchesKeyFilter: Bool = false,
+                isModifierPress: Bool = false) {
         self.kind = kind
         self.isRelease = isRelease
         self.targetProcessID = targetProcessID
@@ -85,6 +94,7 @@ public struct RawInputEvent: Sendable, Equatable {
         self.uptimeNanoseconds = uptimeNanoseconds
         self.eventUptimeNanoseconds = eventUptimeNanoseconds
         self.matchesKeyFilter = matchesKeyFilter
+        self.isModifierPress = isModifierPress
     }
 }
 
@@ -124,6 +134,11 @@ public enum TakeoverSignal: Sendable, Equatable {
     case input(ObservedInput)
     /// The native gate cancelled `generation`. Report the interruption to the core.
     case cancelled(generation: UInt64, reason: DispatchGate.CancellationReason)
+    /// A non-exempt key press while no task is active (the gate is idle, as
+    /// it is while voice listens). Carries nothing about the key. Never
+    /// forwarded to the core: hands-free uses it to stop listening. The
+    /// gate's ``DispatchGate/State/typingRevision`` already counted it.
+    case typing
 }
 
 /// Native user takeover: observes physical input and cancels the
@@ -144,6 +159,14 @@ public enum TakeoverSignal: Sendable, Equatable {
 /// the core does not know the predicate. Stop and Escape cancel through
 /// ``DispatchGate/cancel(_:)`` directly. Everything else, including events
 /// whose destination or origin is unknown, yields to the user.
+///
+/// While the gate is idle nothing is forwarded or cancelled, but a
+/// non-exempt key press is reported as ``TakeoverSignal/typing`` (and counted
+/// in ``DispatchGate/State/typingRevision``) so hands-free can stop when the
+/// user types. That is the same observation, never a broader one: only while
+/// the monitor already runs, and only that a key went down. A modifier press
+/// is reported once the next key event shows it was not the start of the talk
+/// shortcut (see ``DispatchGate/State/typingRevision``).
 ///
 /// ``signals`` is bounded (`bufferingNewest(64)`) and may drop old signals
 /// when nobody reads it. Cancellation never depends on it: the gate is
@@ -286,10 +309,11 @@ public final class TakeoverMonitor: Sendable {
         let input = Self.classify(raw, ownProcessID: ownProcessID, targetProcessID: target)
         let callerExempt = exemption?(input) ?? false
         let exempt = input.destination == .swoopPanel || input.provenance == .selfGenerated || callerExempt
-        let (phase, cancelled) = gate.handleInput(input, isExempt: exempt, now: clock)
+        let (phase, cancelled, typed) = gate.handleInput(input, isExempt: exempt, now: clock)
         if let cancelled {
             continuation.yield(.cancelled(generation: cancelled, reason: .userInput))
         }
+        if phase == .idle, typed { continuation.yield(.typing) }
         // The core does not know the caller's predicate: forwarding would interrupt there.
         guard phase != .idle, !callerExempt, shouldForward(input, force: cancelled != nil) else { return }
         continuation.yield(.input(input))
@@ -346,6 +370,6 @@ public final class TakeoverMonitor: Sendable {
         }
         return ObservedInput(kind: raw.kind, destination: destination, provenance: provenance, isRelease: raw.isRelease,
                              uptimeNanoseconds: raw.uptimeNanoseconds, eventUptimeNanoseconds: raw.eventUptimeNanoseconds,
-                             matchesKeyFilter: raw.matchesKeyFilter)
+                             matchesKeyFilter: raw.matchesKeyFilter, isModifierPress: raw.isModifierPress)
     }
 }

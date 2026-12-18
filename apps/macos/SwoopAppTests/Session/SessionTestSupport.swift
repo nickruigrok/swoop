@@ -102,7 +102,7 @@ final class FakeInputSource: InputEventSource, @unchecked Sendable {
         let handlers = lock.withLock { self.handlers }
         handlers?.event(RawInputEvent(kind: .key, isRelease: facts.isRelease, targetProcessID: process, sourceProcessID: 0,
                                       isFromHIDSystem: true, uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds,
-                                      matchesKeyFilter: facts.matchesKeyFilter))
+                                      matchesKeyFilter: facts.matchesKeyFilter, isModifierPress: facts.isModifierPress))
     }
 }
 

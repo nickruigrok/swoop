@@ -199,12 +199,13 @@ struct TakeoverMonitorTests {
         #expect(gate.refusal(forGeneration: 1) == .cancelled)
     }
 
-    @Test("Awaiting approval forwards input to the core without cancelling; idle forwards nothing")
+    @Test("Awaiting approval forwards input to the core without cancelling; idle forwards no input, only the typing notice")
     func approvalAndIdle() async {
         let gate = DispatchGate()
         let source = FakeAXInputSource()
-        let monitor = TakeoverMonitor(source: source, gate: gate, ownProcessID: own)
-        monitor.start(targetProcessID: target)
+        var monitor: TakeoverMonitor? = TakeoverMonitor(source: source, gate: gate, ownProcessID: own)
+        let stream = monitor!.signals
+        monitor!.start(targetProcessID: target)
 
         source.send(raw(.key, to: target, at: 1))
         gate.arm(generation: 2, phase: .awaitingApproval)
@@ -212,8 +213,137 @@ struct TakeoverMonitorTests {
         #expect(gate.state.cancellation == nil)
         #expect(gate.state.phase == .awaitingApproval)
 
-        let signals = await collect(monitor, count: 1)
-        #expect(signals == [.input(ObservedInput(kind: .pointerButton, destination: .swoopPanel, provenance: .physical, isRelease: false, uptimeNanoseconds: 2))])
+        // Teardown cancels the approval, so the stream ends with that cancellation.
+        monitor = nil  // finishes the stream, so a missing signal fails instead of hanging
+        var signals: [TakeoverSignal] = []
+        for await signal in stream { signals.append(signal) }
+        #expect(Array(signals.dropLast()) == [.typing, .input(ObservedInput(kind: .pointerButton, destination: .swoopPanel, provenance: .physical, isRelease: false, uptimeNanoseconds: 2))])
+        #expect(signals.last == .cancelled(generation: 2, reason: .observationLost))
+    }
+
+    @Test("Idle: a non-exempt key press is counted and noticed, nothing is cancelled or forwarded; exempt keys and pointer input are not typing")
+    func idleTyping() async {
+        let gate = DispatchGate()
+        let source = FakeAXInputSource()
+        var monitor: TakeoverMonitor? = TakeoverMonitor(source: source, gate: gate, ownProcessID: own,
+                                                         exemption: { $0.kind == .key && $0.isRelease })
+        let stream = monitor!.signals
+        monitor!.start(targetProcessID: target)
+        #expect(gate.state.phase == .idle)
+
+        // Not typing: Swoop's panel, Swoop's own events, caller-exempt releases, pointer input.
+        source.send(raw(.key, to: own, at: 1))
+        source.send(raw(.key, to: target, from: own, hid: false, at: 2))
+        source.send(raw(.key, release: true, to: 77, at: 3))
+        source.send(raw(.pointerButton, to: 77, at: 4))
+        source.send(raw(.scroll, to: target, at: 5))
+        source.send(raw(.pointerMove, to: 0, at: 6))
+        #expect(gate.state.typingRevision == 0)
+
+        // Typing in the target, another app, an unknown destination or from an unknown origin.
+        source.send(raw(.key, to: target, at: 7))
+        source.send(raw(.key, to: 77, at: 8))
+        source.send(raw(.key, to: 0, at: 9))
+        source.send(raw(.key, to: target, from: 99, hid: false, at: 10))
+        #expect(gate.state.typingRevision == 4)
+        #expect(gate.state.cancellation == nil)
+        #expect(gate.arm(generation: 1, phase: .acting), "idle typing never cancels a later task")
+
+        // While a task is active the key cancels it and is forwarded instead; no typing notice.
+        source.send(raw(.key, to: 77, at: 11))
+        #expect(gate.state.cancellation == .userInput)
+        #expect(gate.state.typingRevision == 5, "counted in every phase")
+
+        monitor = nil
+        var signals: [TakeoverSignal] = []
+        for await signal in stream { signals.append(signal) }
+        let typing = signals.filter { $0 == .typing }.count
+        #expect(typing == 4)
+        #expect(!signals.contains { if case .input(let i) = $0 { i.uptimeNanoseconds < 11 } else { false } }, "nothing forwarded while idle")
+        #expect(signals.contains(.cancelled(generation: 1, reason: .userInput)))
+    }
+
+    @Test("A modifier press is typing unless the talk shortcut's own key follows; it still cancels acting work at once")
+    func modifierPresses() async {
+        func key(release: Bool = false, modifier: Bool = false, matched: Bool = false, to pid: pid_t = 77, at time: UInt64) -> RawInputEvent {
+            RawInputEvent(kind: .key, isRelease: release, targetProcessID: pid, sourceProcessID: 0, isFromHIDSystem: true,
+                          uptimeNanoseconds: time, matchesKeyFilter: matched, isModifierPress: modifier)
+        }
+        let gate = DispatchGate()
+        let source = FakeAXInputSource()
+        // As the app's exemption: releases and the registered shortcut's press.
+        var monitor: TakeoverMonitor? = TakeoverMonitor(source: source, gate: gate, ownProcessID: own,
+                                                         exemption: { $0.kind == .key && ($0.isRelease || $0.matchesKeyFilter) })
+        let stream = monitor!.signals
+        monitor!.start(targetProcessID: target)
+
+        // ⌥ then the shortcut's key: push to talk, never typing.
+        source.send(key(modifier: true, at: 1))
+        #expect(gate.state.typingRevision == 0, "held until the next key event")
+        source.send(key(matched: true, at: 2))
+        source.send(key(release: true, at: 3))
+        source.send(key(release: true, at: 4))
+        #expect(gate.state.typingRevision == 0)
+
+        // ⌥ tapped alone: typing once it is let go.
+        source.send(key(modifier: true, at: 5))
+        source.send(key(release: true, at: 6))
+        #expect(gate.state.typingRevision == 1)
+
+        // ⌥ then another key: typing once, not twice.
+        source.send(key(modifier: true, at: 7))
+        source.send(key(at: 8))
+        #expect(gate.state.typingRevision == 2)
+
+        // Two modifiers held for a shortcut that is not registered: the plain key counts.
+        source.send(key(modifier: true, at: 9))
+        source.send(key(modifier: true, at: 10))
+        source.send(key(at: 11))
+        #expect(gate.state.typingRevision == 3)
+
+        // A modifier aimed at Swoop's own panel is not typing elsewhere.
+        source.send(key(modifier: true, to: own, at: 12))
+        source.send(key(release: true, to: own, at: 13))
+        #expect(gate.state.typingRevision == 3)
+        #expect(gate.state.cancellation == nil, "idle input never cancels")
+
+        // Acting: the modifier press cancels at once, before its key event is known.
+        #expect(gate.arm(generation: 1, phase: .acting))
+        source.send(key(modifier: true, to: target, at: 14))
+        #expect(gate.state.cancellation == .userInput)
+        #expect(gate.refusal(forGeneration: 1) == .cancelled)
+        source.send(key(matched: true, to: target, at: 15))
+        #expect(gate.state.typingRevision == 3, "the shortcut's key consumed it")
+
+        monitor = nil
+        var signals: [TakeoverSignal] = []
+        for await signal in stream { signals.append(signal) }
+        #expect(signals.filter { $0 == .typing }.count == 3, "one notice per counted key, none for the shortcut")
+        #expect(signals.contains(.cancelled(generation: 1, reason: .userInput)))
+    }
+
+    @Test("An explicit hands-free start forgets a held modifier press and nothing else")
+    func explicitStartForgetsHeldModifier() {
+        let gate = DispatchGate()
+        func key(release: Bool = false, modifier: Bool = false) -> ObservedInput {
+            ObservedInput(kind: .key, destination: .otherApplication, provenance: .physical, isRelease: release,
+                          uptimeNanoseconds: 1, isModifierPress: modifier)
+        }
+        func handle(_ input: ObservedInput, exempt: Bool = false) -> Bool {
+            gate.handleInput(input, isExempt: exempt, now: { 1 }).typed
+        }
+        #expect(handle(key()))
+        #expect(!handle(key(modifier: true)), "held before the start")
+        let takeovers = gate.state.takeoverRevision
+        #expect(gate.typingRevisionForExplicitStart() == 1, "the count itself is unchanged")
+        #expect(gate.state.takeoverRevision == takeovers)
+        #expect(gate.state.cancellation == nil)
+        #expect(!handle(key(release: true), exempt: true), "let go after the start: not typing")
+        // Keys pressed after the start count as before.
+        #expect(!handle(key(modifier: true)))
+        #expect(handle(key(release: true), exempt: true), "held during hands-free, let go alone: typing")
+        #expect(handle(key()))
+        #expect(gate.typingRevisionForExplicitStart() == 3)
     }
 
     @Test("Pointer moves are coalesced when forwarded, other kinds never are")

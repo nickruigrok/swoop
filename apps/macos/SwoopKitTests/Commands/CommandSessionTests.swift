@@ -501,6 +501,36 @@ struct CommandSessionTests {
         #expect(h.session.status.reason == .modelDone)
     }
 
+    @Test("Act: emoji labels the provider can't take are left out; the goal continues and Save can't be pressed")
+    func unusableLabelsContinue() async throws {
+        let assistant = DraftAnsweringAssistant { draft in
+            draft.priorOutcomes.isEmpty
+                ? ScriptedRemote.proposal("focus", element: draft.elements.first { $0.role == "searchField" }?.id)
+                : ScriptedRemote.proposal("done")
+        }
+        let h = try CommandHarness(assistant: assistant)
+        let joined = CommandRemotePayloadTests.joinedLabel
+        for node in [h.scene.search, h.scene.saveA, h.scene.saveB] { h.scene.backend.set("AXTitle", .string(joined), on: node) }
+        await h.startActing()
+        await h.session.selectModel(ScriptedRemote.connection, ScriptedRemote.selection(), signedIn: true)
+        try await h.grantConsent()
+        await h.submit("go to the search box")
+
+        let draft = try #require(assistant.drafts.first, "the request is sent, not rejected as invalid")
+        #expect(!draft.elements.contains { $0.label == joined })
+        #expect(!draft.elements.contains { $0.actions.contains(.press) })
+        #expect(draft.elements.first { $0.role == "searchField" }.map { $0.label == nil && $0.actions.contains(.focus) } == true)
+        let approval = try #require(h.session.approval)
+        #expect(approval.kind == .action(.focus, direction: nil))
+        h.session.approve(approval)
+        await h.session.settle()
+        #expect(h.mutations == [.setFocused])
+        #expect(h.mutatedNodes == [h.scene.search])
+        #expect(assistant.drafts.count == 2, "the verified step does not invalidate the next request")
+        #expect(assistant.drafts.last?.priorOutcomes == ["focus searchField: verified"])
+        #expect(h.session.status.reason == .modelDone)
+    }
+
     @Test("Act: a model inserts only the user's quoted text, after approval")
     func modelInsertsUserText() async throws {
         let assistant = DraftAnsweringAssistant { draft in

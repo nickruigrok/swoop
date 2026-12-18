@@ -29,8 +29,10 @@ import os
 ///   set for a separate permission-based integration run.
 public final class EventTapInputSource: InputEventSource {
     /// Asked on the observer's thread about each key-down (code and
-    /// Command, Option, Control, Shift), and about Fn being let go (code
-    /// ``fnKeyCode``). Its answer becomes ``RawInputEvent/matchesKeyFilter``.
+    /// Command, Option, Control, Shift), and about Fn going down or being let
+    /// go (code ``fnKeyCode``). For a key-down its answer becomes
+    /// ``RawInputEvent/matchesKeyFilter``; for Fn it says whether Fn belongs
+    /// to the talk shortcut (see ``keyFacts(_:keyCode:flags:filter:)``).
     /// It must not keep or log what it is given.
     public typealias KeyFilter = @Sendable (_ keyCode: UInt16, _ modifiers: TalkShortcut.Modifiers) -> Bool
 
@@ -77,30 +79,41 @@ public final class EventTapInputSource: InputEventSource {
     public static let fnKeyCode: UInt16 = 0x3F
 
     /// Whether a keyboard event ends a press, and whether ``KeyFilter``
-    /// accepts it (key-downs and Fn's release only). A `flagsChanged` event is
-    /// a release when its own modifier key is no longer down; Caps Lock, an
-    /// unknown key and an event without device flags count as presses (they
-    /// fail closed). Fn's release is not reported as one: it is exempt only
-    /// when the filter says Fn belongs to the talk shortcut.
-    static func keyFacts(_ type: CGEventType, keyCode: Int64, flags: CGEventFlags, filter: KeyFilter?) -> (isRelease: Bool, matchesKeyFilter: Bool) {
+    /// accepts it (key-downs only). A `flagsChanged` event is a release when
+    /// its own modifier key is no longer down; Caps Lock, an unknown key and
+    /// an event without device flags count as presses (they fail closed).
+    ///
+    /// `isModifierPress` is a yes or no only: Command, Shift, Option or
+    /// Control going down. It never changes takeover, which treats it like any
+    /// other press; hands-free uses it to wait for the key that follows (see
+    /// ``DispatchGate/State/typingRevision``). Caps Lock and unknown keys are
+    /// not modifier presses.
+    ///
+    /// Fn is a modifier only when the filter says it belongs to the talk
+    /// shortcut (a function key, typed with Fn held on many keyboards): its
+    /// press is then a modifier press and its release a release. Otherwise
+    /// Fn, pressed or let go, is an ordinary key.
+    static func keyFacts(_ type: CGEventType, keyCode: Int64, flags: CGEventFlags, filter: KeyFilter?)
+        -> (isRelease: Bool, matchesKeyFilter: Bool, isModifierPress: Bool) {
         switch type {
         case .keyUp:
-            return (true, false)
+            return (true, false, false)
         case .keyDown:
-            guard let filter else { return (false, false) }
-            return (false, filter(UInt16(truncatingIfNeeded: keyCode), modifiers(flags)))
+            guard let filter else { return (false, false, false) }
+            return (false, filter(UInt16(truncatingIfNeeded: keyCode), modifiers(flags)), false)
         case .flagsChanged where keyCode == Int64(fnKeyCode):
-            guard let filter, !flags.contains(.maskSecondaryFn) else { return (false, false) }
-            return (false, filter(fnKeyCode, modifiers(flags)))
+            guard let filter, filter(fnKeyCode, modifiers(flags)) else { return (false, false, false) }
+            let pressed = flags.contains(.maskSecondaryFn)
+            return (!pressed, false, pressed)
         case .flagsChanged:
-            guard let (side, other, any) = modifierMasks[keyCode] else { return (false, false) }
+            guard let (side, other, any) = modifierMasks[keyCode] else { return (false, false, false) }
             let raw = flags.rawValue
             // Released: this key's device bit is clear, and either no key of
             // its kind is down or the other side's key still is.
             let released = raw & side == 0 && (!flags.contains(any) || raw & other != 0)
-            return (released, false)
+            return (released, false, !released)
         default:
-            return (false, false)
+            return (false, false, false)
         }
     }
 
@@ -238,7 +251,7 @@ private final class EventTapRunner: @unchecked Sendable {
         let now = DispatchTime.now().uptimeNanoseconds
         let key = kind == .key
             ? EventTapInputSource.keyFacts(type, keyCode: event.getIntegerValueField(.keyboardEventKeycode), flags: event.flags, filter: keyFilter)
-            : (isRelease: pointerRelease, matchesKeyFilter: false)
+            : (isRelease: pointerRelease, matchesKeyFilter: false, isModifierPress: false)
         if let onDoubleEscape, type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
             let escape = event.getIntegerValueField(.keyboardEventKeycode) == 53
                 && event.flags.intersection([.maskShift, .maskControl, .maskAlternate, .maskCommand]).isEmpty
@@ -252,7 +265,8 @@ private final class EventTapRunner: @unchecked Sendable {
             isFromHIDSystem: event.getIntegerValueField(.eventSourceStateID) == Int64(CGEventSourceStateID.hidSystemState.rawValue),
             uptimeNanoseconds: now,
             eventUptimeNanoseconds: EventTimestamp.uptimeNanoseconds(event.timestamp, now: now),
-            matchesKeyFilter: key.matchesKeyFilter
+            matchesKeyFilter: key.matchesKeyFilter,
+            isModifierPress: key.isModifierPress
         ))
     }
 

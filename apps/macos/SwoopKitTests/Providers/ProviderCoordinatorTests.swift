@@ -192,7 +192,10 @@ struct ProviderCoordinatorTests {
         try await harness.ready()
         let prepared = try await harness.prepare()
         let running = harness.submitInBackground(prepared)
-        #expect(await harness.waitForInFlight())
+        // In-flight status precedes the adapter starting its relative delay.
+        // Advancing sooner would leave that delay waiting on a frozen clock.
+        let responseDeadline = clock.deadline(after: .seconds(1))
+        try #require(await eventually { clock.hasSleeper(until: responseDeadline) })
         let second = try await harness.prepare()
         #expect(await harness.coordinator.submit(second).result.failure == .requestInFlight)
         harness.clock.advance(by: .seconds(1))

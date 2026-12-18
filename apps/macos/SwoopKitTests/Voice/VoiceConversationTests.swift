@@ -27,6 +27,19 @@ final class FakeReadback: VoiceReadback {
     }
 }
 
+/// A session's observed typing count. Tests advance it without any notice,
+/// as when the session's typing notice is dropped or still queued.
+@MainActor
+final class FakeTypingSource: VoiceConversationTypingSource {
+    var observedTypingCount: UInt64 = 0
+    private(set) var explicitStarts = 0
+    func type() { observedTypingCount &+= 1 }
+    func typingCountForExplicitStart() -> UInt64 {
+        explicitStarts += 1
+        return observedTypingCount
+    }
+}
+
 @MainActor
 @Suite("Hands-free conversation")
 struct VoiceConversationTests {
@@ -431,6 +444,151 @@ struct VoiceConversationTests {
         #expect(pushToTalk.phase == .idle)
         scheduler.advance(by: conversation.configuration.turnGapNanoseconds)
         #expect(conversation.phase == .listening)
+    }
+
+    // MARK: Typing across the whole conversation (no notice needed)
+
+    /// Starts reading "Scrolled down." after one turn, with `source` bound.
+    func speakingAfterOneTurn(_ source: FakeTypingSource) async {
+        conversation.typingSource = source
+        conversation.readsResponsesAloud = true
+        conversation.update(Self.ready)
+        #expect(conversation.start())
+        await finishTurn("scroll down")
+        conversation.update(VoiceConversationSession(canListen: true, response: .init(id: 2, text: "Scrolled down.")))
+        scheduler.advance(by: conversation.configuration.turnGapNanoseconds)
+        #expect(conversation.phase == .speaking)
+    }
+
+    @Test func typingBeforeTheStartDoesNotCount() async {
+        let source = FakeTypingSource()
+        conversation.typingSource = source
+        source.type()
+        conversation.update(Self.ready)
+        #expect(source.explicitStarts == 0, "binding a source is not an explicit start")
+        #expect(conversation.start())
+        #expect(source.explicitStarts == 1)
+        #expect(conversation.phase == .listening)
+        #expect(!conversation.typedSinceStart)
+        #expect(conversation.typingCountAtStart(of: source) == 1)
+    }
+
+    @Test func typingWhileWaitingKeepsTheMicrophoneClosed() async {
+        let source = FakeTypingSource()
+        conversation.typingSource = source
+        conversation.update(Self.busy)
+        #expect(conversation.start())
+        source.type()
+        conversation.update(Self.ready)
+        #expect(conversation.phase == .off)
+        #expect(conversation.lastEnd == .typed)
+        #expect(engine.startCount == 0)
+        #expect(pushToTalk.phase == .idle)
+    }
+
+    @Test func typingBetweenTurnsKeepsTheMicrophoneClosedWithoutAnyUpdate() async {
+        let source = FakeTypingSource()
+        conversation.typingSource = source
+        let handle = await startListening()
+        speak("scroll down", on: handle)
+        handle.emit(.final("scroll down"))
+        #expect(conversation.phase == .waiting)
+        source.type()
+        // Only the gap timer runs: no session update arrives.
+        scheduler.advance(by: conversation.configuration.turnGapNanoseconds)
+        #expect(conversation.phase == .off)
+        #expect(conversation.lastEnd == .typed)
+        #expect(engine.startCount == 1, "the microphone never reopened")
+        #expect(log.transcripts.map(\.text) == ["scroll down"], "the handed-over request stands")
+        scheduler.advance(by: 60_000_000_000)
+        conversation.update(Self.ready)
+        #expect(engine.startCount == 1, "never restarts on its own")
+    }
+
+    @Test func aTranscriptAfterTypingEndsHandsFree() async {
+        let source = FakeTypingSource()
+        conversation.typingSource = source
+        let handle = await startListening()
+        speak("scroll down", on: handle)
+        source.type()
+        handle.emit(.final("scroll down"))
+        #expect(conversation.phase == .off)
+        #expect(conversation.lastEnd == .typed)
+        #expect(conversation.completedTurns == 0)
+        #expect(conversation.typedSinceStart, "the session can still discard the late transcript")
+        scheduler.advance(by: conversation.configuration.turnGapNanoseconds)
+        conversation.update(Self.ready)
+        #expect(engine.startCount == 1)
+    }
+
+    @Test func typingWhileReadingAloudStopsAtTheNextUpdate() async {
+        let source = FakeTypingSource()
+        await speakingAfterOneTurn(source)
+        source.type()
+        conversation.update(VoiceConversationSession(canListen: true, response: .init(id: 2, text: "Scrolled down.")))
+        #expect(conversation.phase == .off)
+        #expect(conversation.lastEnd == .typed)
+        #expect(readback.stopCount == 1, "reading stopped")
+        scheduler.advance(by: 60_000_000_000)
+        #expect(engine.startCount == 1)
+    }
+
+    @Test func typingWhileReadingAloudNeverReopensTheMicrophoneAfterwards() async {
+        let source = FakeTypingSource()
+        await speakingAfterOneTurn(source)
+        source.type()
+        readback.finish()
+        #expect(conversation.phase == .off)
+        #expect(conversation.lastEnd == .typed)
+        scheduler.advance(by: conversation.configuration.turnGapNanoseconds)
+        conversation.update(Self.ready)
+        #expect(engine.startCount == 1)
+        #expect(pushToTalk.phase == .idle)
+    }
+
+    @Test func anExplicitRestartCountsFromItsOwnStart() async {
+        let source = FakeTypingSource()
+        conversation.typingSource = source
+        _ = await startListening()
+        source.type()
+        conversation.update(Self.ready)
+        #expect(conversation.lastEnd == .typed)
+        #expect(engine.startCount == 1)
+
+        #expect(conversation.start(), "the user starts hands-free again")
+        #expect(source.explicitStarts == 2, "each explicit start samples its own baseline")
+        #expect(conversation.phase == .listening)
+        #expect(conversation.lastEnd == nil)
+        #expect(!conversation.typedSinceStart)
+        let handle = await startedHandle()
+        #expect(engine.startCount == 2)
+        speak("scroll up", on: handle)
+        handle.emit(.final("scroll up"))
+        scheduler.advance(by: conversation.configuration.turnGapNanoseconds)
+        #expect(conversation.phase == .listening)
+        _ = await startedHandle()
+        #expect(engine.startCount == 3)
+    }
+
+    @Test func pushToTalkStillTakesOverWhileTypingIsWatched() async {
+        let source = FakeTypingSource()
+        conversation.typingSource = source
+        _ = await startListening()
+        #expect(pushToTalk.press(.shortcut))
+        #expect(conversation.lastEnd == .pushToTalk)
+        source.type()
+        conversation.update(Self.ready)
+        #expect(conversation.lastEnd == .pushToTalk, "typing after hands-free ended changes nothing")
+        #expect(pushToTalk.phase == .listening(.shortcut))
+    }
+
+    @Test func resetUnbindsTheTypingSource() async {
+        let source = FakeTypingSource()
+        conversation.typingSource = source
+        _ = await startListening()
+        conversation.reset()
+        #expect(conversation.typingSource == nil)
+        #expect(conversation.typingCountAtStart(of: source) == nil)
     }
 
     @Test func onlySwoopsOwnShortSentencesAreSafeToRead() {

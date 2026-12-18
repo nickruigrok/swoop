@@ -105,6 +105,9 @@ public final class CommandSession: ObservableObject {
     public var onReleaseCapture: (@MainActor () -> Void)?
     /// Every decision, for diagnostics. Decisions carry IDs and tags only, never text.
     public var onDecision: (@MainActor (CommandDecision) -> Void)?
+    /// A key was pressed while no task was active (``TakeoverSignal/typing``).
+    /// Nothing about the key. The engine is not told; hands-free stops on it.
+    public var onTyping: (@MainActor () -> Void)?
 
     // MARK: Dependencies
 
@@ -1117,23 +1120,14 @@ public final class CommandSession: ObservableObject {
         lastPerformed = nil
     }
 
-    /// `focus searchField "Search": verified`, for the model's next request.
-    /// Role and label only (the label was already described to the model).
+    /// Reports the verified step to the model's next request
+    /// (see ``CommandRemotePayload/verifiedOutcome(_:direction:element:)``).
     private func recordVerifiedStep() {
         guard let (action, direction, elementID) = lastPerformed else { return }
         lastPerformed = nil
-        let element = elements[elementID]
-        var summary = "\(action)"
-        if let direction { summary += " \(direction)" }
-        summary += " \(CommandRemotePayload.roleName(element?.role))"
-        if let label = element?.label, element?.isSecure == false {
-            let allowance = max(0, ProviderRequestLimits.priorOutcomeCharacters - summary.count - 16)
-            summary += " \"\(label.prefix(allowance))\""
-        }
-        summary += ": verified"
-        let clean = CommandRemotePayload.explanation(summary)
-        guard clean.count <= ProviderRequestLimits.priorOutcomeCharacters else { return }
-        priorOutcomes = Array((priorOutcomes + [clean]).suffix(ProviderRequestLimits.priorOutcomeCount))
+        guard let outcome = CommandRemotePayload.verifiedOutcome(action, direction: direction, element: elements[elementID])
+        else { return }
+        priorOutcomes = Array((priorOutcomes + [outcome]).suffix(ProviderRequestLimits.priorOutcomeCount))
     }
 
     private func applyCleanup(_ cleanup: CommandCleanup) {
@@ -1231,6 +1225,9 @@ public final class CommandSession: ObservableObject {
             // the user took the window back, so the request never starts.
             if let queued = queuedAction, generation >= queued.generation, reason != .requested { dropQueuedAction() }
             reconcileGate()
+
+        case .typing:
+            onTyping?()
         }
     }
 

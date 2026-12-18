@@ -16,10 +16,12 @@ private func transcript(_ text: String) -> VoiceOutcome {
 private let movedBounds = CGRect(x: 160, y: 100, width: 800, height: 600)
 private let movedWindow = WindowDescriptor(windowNumber: 7, processID: SessionHarness.targetPID, applicationName: "Fixture",
                                            title: "Synthetic", bounds: movedBounds)
-private let optionSpace = TalkShortcut(keyCode: 0x31, modifiers: [.option])
+private let controlOptionK = TalkShortcut(keyCode: 0x28, modifiers: [.control, .option]) // ⌃⌥K
 private let functionKey = TalkShortcut(keyCode: 0x60, modifiers: []) // F5
 /// Left Option down, as the window server reports it (device and generic bits).
 private let leftOptionDown = CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | 0x20)
+/// Left Control and left Option down.
+private let controlOptionDown = CGEventFlags(rawValue: leftOptionDown.rawValue | CGEventFlags.maskControl.rawValue | 0x01)
 
 @MainActor
 private func actHarness(_ h: SessionHarness = SessionHarness()) async -> (SessionHarness, DeferredFocus) {
@@ -504,7 +506,7 @@ struct SessionTakeoverKeyTests {
     @Test("Lifting the talk shortcut's modifier after its release is not a takeover")
     func modifierReleaseAfterShortcut() async {
         let exemption = TalkShortcutExemption()
-        exemption.setShortcut(optionSpace)
+        exemption.setShortcut(controlOptionK)
         let h = SessionHarness(exemption: exemption)
         #expect(await h.start())
         await h.act()
@@ -515,17 +517,19 @@ struct SessionTakeoverKeyTests {
     @Test("The registered shortcut's own press is exempt; any other key press still cancels, held or not")
     func onlyTheShortcutPress() async {
         let exemption = TalkShortcutExemption()
-        exemption.setShortcut(optionSpace)
+        exemption.setShortcut(controlOptionK)
         let filter: EventTapInputSource.KeyFilter = exemption.matches
         let target = SessionHarness.targetPID
         let cases: [(String, @Sendable (FakeInputSource) -> Void, Bool)] = [
-            ("shortcut press", { $0.key(.keyDown, keyCode: 0x31, flags: leftOptionDown, filter: filter, to: target) }, true),
-            ("unrelated key", { $0.key(.keyDown, keyCode: 0x00, flags: leftOptionDown, filter: filter, to: target) }, false),
+            ("shortcut press", { $0.key(.keyDown, keyCode: 0x28, flags: controlOptionDown, filter: filter, to: target) }, true),
+            ("unrelated key", { $0.key(.keyDown, keyCode: 0x00, flags: controlOptionDown, filter: filter, to: target) }, false),
             ("shortcut key, other modifiers", {
-                $0.key(.keyDown, keyCode: 0x31, flags: CGEventFlags(rawValue: leftOptionDown.rawValue | CGEventFlags.maskShift.rawValue | 0x02),
+                $0.key(.keyDown, keyCode: 0x28, flags: CGEventFlags(rawValue: controlOptionDown.rawValue | CGEventFlags.maskShift.rawValue | 0x02),
                        filter: filter, to: target)
             }, false),
             ("modifier press", { $0.key(.flagsChanged, keyCode: 0x38, flags: CGEventFlags(rawValue: CGEventFlags.maskShift.rawValue | 0x02), to: target) }, false),
+            // Hands-free waits for the next key to tell ⌃⌥K from typing; takeover never does.
+            ("the shortcut's own modifier press", { $0.key(.flagsChanged, keyCode: 0x3A, flags: controlOptionDown, filter: filter, to: target) }, false),
         ]
         for (name, send, exempt) in cases {
             let h = SessionHarness(exemption: exemption)
@@ -541,13 +545,13 @@ struct SessionTakeoverKeyTests {
         #expect(await h.start())
         await h.act()
         let input = h.input
-        #expect(!(await performs(h) { input.key(.keyDown, keyCode: 0x31, flags: leftOptionDown, filter: filter, to: target) }))
+        #expect(!(await performs(h) { input.key(.keyDown, keyCode: 0x28, flags: controlOptionDown, filter: filter, to: target) }))
     }
 
     @Test("The event tap tells releases from presses and passes only the filter's yes or no")
     func keyFacts() {
         let exemption = TalkShortcutExemption()
-        exemption.setShortcut(optionSpace)
+        exemption.setShortcut(controlOptionK)
         let filter: EventTapInputSource.KeyFilter = exemption.matches
         func facts(_ type: CGEventType, _ keyCode: Int64, _ flags: CGEventFlags, _ filter: EventTapInputSource.KeyFilter? = nil) -> [Bool] {
             let facts = EventTapInputSource.keyFacts(type, keyCode: keyCode, flags: flags, filter: filter)
@@ -562,22 +566,67 @@ struct SessionTakeoverKeyTests {
         #expect(facts(.flagsChanged, 0x3D, leftOptionDown) == [true, false], "right released, left held")
         #expect(facts(.flagsChanged, 0x3A, .maskAlternate) == [false, false], "no device bits: a press")
         #expect(facts(.flagsChanged, 0x39, []) == [false, false], "Caps Lock is never a release")
-        #expect(facts(.keyDown, 0x31, leftOptionDown, filter) == [false, true])
-        #expect(facts(.keyDown, 0x31, [], filter) == [false, false])
-        #expect(facts(.keyUp, 0x31, leftOptionDown, filter) == [true, false], "the filter sees key-downs only")
-        #expect(facts(.flagsChanged, 0x3F, [], filter) == [false, false], "Fn is not part of ⌥Space")
+        #expect(facts(.keyDown, 0x28, controlOptionDown, filter) == [false, true])
+        #expect(facts(.keyDown, 0x28, [], filter) == [false, false])
+        #expect(facts(.keyUp, 0x28, controlOptionDown, filter) == [true, false], "the filter sees key-downs only")
+        #expect(facts(.flagsChanged, 0x3F, [], filter) == [false, false], "Fn is not part of ⌃⌥K")
         exemption.setShortcut(functionKey)
-        #expect(facts(.flagsChanged, 0x3F, [], filter) == [false, true], "Fn let go: part of a function-key shortcut")
+        #expect(facts(.flagsChanged, 0x3F, [], filter) == [true, false], "Fn let go: a release, for a function-key shortcut")
         #expect(facts(.flagsChanged, 0x3F, .maskSecondaryFn, filter) == [false, false], "Fn pressed")
         #expect(facts(.flagsChanged, 0x3F, []) == [false, false], "no filter: an ordinary key")
         exemption.setShortcut(nil)
-        #expect(facts(.keyDown, 0x31, leftOptionDown, filter) == [false, false])
+        #expect(facts(.keyDown, 0x28, controlOptionDown, filter) == [false, false])
         #expect(facts(.flagsChanged, 0x3F, [], filter) == [false, false])
+
+        // Modifier presses: a yes or no only, for Command, Shift, Option and Control going down.
+        func modifier(_ type: CGEventType, _ keyCode: Int64, _ flags: CGEventFlags) -> Bool {
+            EventTapInputSource.keyFacts(type, keyCode: keyCode, flags: flags, filter: nil).isModifierPress
+        }
+        #expect(modifier(.flagsChanged, 0x3A, leftOptionDown), "left Option pressed")
+        #expect(modifier(.flagsChanged, 0x3A, .maskAlternate), "no device bits: still a modifier press")
+        #expect(modifier(.flagsChanged, 0x38, CGEventFlags(rawValue: CGEventFlags.maskShift.rawValue | 0x02)), "left Shift pressed")
+        #expect(!modifier(.flagsChanged, 0x3A, []), "a release is not a press")
+        #expect(!modifier(.flagsChanged, 0x39, []), "Caps Lock is an ordinary key")
+        #expect(!modifier(.flagsChanged, 0x3F, .maskSecondaryFn), "no filter: Fn is an ordinary key")
+        #expect(!modifier(.keyDown, 0x28, controlOptionDown), "a key-down with Control and Option held is a key")
+        #expect(!modifier(.keyUp, 0x3A, []))
+        // Fn is a modifier press only while the registered shortcut is a function key.
+        func fnPressIsModifier(_ shortcut: TalkShortcut?) -> Bool {
+            exemption.setShortcut(shortcut)
+            return EventTapInputSource.keyFacts(.flagsChanged, keyCode: 0x3F, flags: .maskSecondaryFn, filter: filter).isModifierPress
+        }
+        #expect(fnPressIsModifier(functionKey), "Fn going down for F5")
+        #expect(!fnPressIsModifier(controlOptionK), "Fn is not part of ⌃⌥K")
+        #expect(!fnPressIsModifier(nil), "nothing registered")
+    }
+
+    @Test("The shortcuts these tests register pass registration validation; ⌥Space does not")
+    func testShortcutsAreRegistrable() {
+        #expect(controlOptionK.isValid)
+        #expect(functionKey.isValid)
+        #expect(TalkShortcut(keyCode: 0x31, modifiers: [.option]).rejection == .needsTwoModifiers)
+    }
+
+    @Test("Fn going down cancels acting work at once, even for a function-key shortcut")
+    func fnPressCancels() async {
+        for shortcut in [functionKey, controlOptionK] {
+            let exemption = TalkShortcutExemption()
+            exemption.setShortcut(shortcut)
+            let filter: EventTapInputSource.KeyFilter = exemption.matches
+            let h = SessionHarness(exemption: exemption)
+            #expect(await h.start())
+            await h.act()
+            let input = h.input
+            #expect(!(await performs(h) {
+                input.key(.flagsChanged, keyCode: 0x3F, flags: .maskSecondaryFn, filter: filter, to: SessionHarness.targetPID)
+            }), "\(shortcut)")
+            #expect(h.accessibility.refusals.contains(.cancelled), "\(shortcut)")
+        }
     }
 
     @Test("Letting go of Fn is not a takeover only while the talk shortcut is a function key")
     func fnRelease() async {
-        for (shortcut, exempt) in [(functionKey, true), (optionSpace, false)] {
+        for (shortcut, exempt) in [(functionKey, true), (controlOptionK, false)] {
             let exemption = TalkShortcutExemption()
             exemption.setShortcut(shortcut)
             let filter: EventTapInputSource.KeyFilter = exemption.matches
@@ -600,7 +649,7 @@ struct SessionTakeoverKeyTests {
         let click = ObservedInput(kind: .pointerButton, destination: .target, provenance: .physical, isRelease: true, uptimeNanoseconds: 1)
         #expect(exemption.isExempt(key(release: true)))
         #expect(!exemption.isExempt(key(matched: true)), "nothing registered")
-        exemption.setShortcut(optionSpace)
+        exemption.setShortcut(controlOptionK)
         #expect(exemption.isExempt(key(matched: true)))
         #expect(!exemption.isExempt(key()))
         #expect(!exemption.isExempt(click))

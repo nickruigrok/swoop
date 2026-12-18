@@ -74,10 +74,46 @@ public final class DispatchGate: Sendable {
         var lastHandBack: UInt64 = 0
         /// Tracks takeover across changes of generation, including idle gaps.
         var takeoverRevision: UInt64 = 0
+        /// Counts non-exempt key presses observed in any phase, idle
+        /// included. Only that a key went down: never which key. Hands-free
+        /// compares it across a whole conversation, so typing ends it even
+        /// when the ``TakeoverSignal/typing`` notice was dropped or arrives late.
+        ///
+        /// A Command, Shift, Option or Control press (and Fn's, while the
+        /// talk shortcut is a function key) is held until the next key event:
+        /// the registered talk shortcut's own key-down (an exempt press the
+        /// key filter matched) consumes it, so pressing ⌃⌥ for ⌃⌥K or Fn for
+        /// F5 is push to talk, not typing. Any other key-down, or any key
+        /// release, counts it. Takeover never waits: a modifier press cancels
+        /// acting work at once like every other key.
+        public internal(set) var typingRevision: UInt64 = 0
+        /// A modifier press not yet counted as typing or consumed by the talk
+        /// shortcut. Forgotten when hands-free explicitly starts
+        /// (``DispatchGate/typingRevisionForExplicitStart()``).
+        var heldModifierPress = false
 
         mutating func recordTakeover() {
             takeoverRevision &+= 1
             handBack?.takenOver = true
+        }
+
+        /// Advances ``typingRevision`` for `input`; true when it did.
+        mutating func recordTyping(_ input: ObservedInput, isExempt: Bool) -> Bool {
+            guard input.kind == .key else { return false }
+            if input.isRelease {
+                // A modifier let go without the shortcut's key: it was typing.
+                guard heldModifierPress else { return false }
+            } else if isExempt {
+                // The talk shortcut's own press consumes the modifiers held for it.
+                if input.matchesKeyFilter { heldModifierPress = false }
+                return false
+            } else if input.isModifierPress {
+                heldModifierPress = true
+                return false
+            }
+            heldModifierPress = false
+            typingRevision &+= 1
+            return true
         }
     }
 
@@ -91,6 +127,18 @@ public final class DispatchGate: Sendable {
     public init() {}
 
     public var state: State { lock.withLock { $0 } }
+
+    /// ``State/typingRevision`` for a hands-free conversation the user
+    /// explicitly starts now, sampled in the same step that forgets a held
+    /// modifier press: a key that went down before the start is not typing
+    /// when it is let go during the conversation. Keys pressed from now on
+    /// count as usual. Never touches takeover or cancellation.
+    public func typingRevisionForExplicitStart() -> UInt64 {
+        lock.withLock { state in
+            state.heldModifierPress = false
+            return state.typingRevision
+        }
+    }
 
     /// Arms the gate for `generation`. Returns false, leaving the gate
     /// unchanged, for an older generation, for a cancelled generation (a
@@ -243,15 +291,18 @@ public final class DispatchGate: Sendable {
     /// except pointer travel cancels (the core's `input` rule). Returns the
     /// phase the input arrived in and the generation it cancelled, if any,
     /// from the same lock acquisition. A watched focus hand-back follows the
-    /// awaiting-approval rule, whatever the phase.
-    func handleInput(_ input: ObservedInput, isExempt: Bool, now: @Sendable () -> UInt64) -> (phase: Phase, cancelled: UInt64?) {
+    /// awaiting-approval rule, whatever the phase. A non-exempt key press also
+    /// advances ``State/typingRevision``, whatever the phase (`typed`).
+    func handleInput(_ input: ObservedInput, isExempt: Bool, now: @Sendable () -> UInt64)
+        -> (phase: Phase, cancelled: UInt64?, typed: Bool) {
         lock.withLock { state in
             let phase = state.phase
             if !isExempt, input.kind != .pointerMove { state.recordTakeover() }
-            guard state.cancellation == nil, !isExempt else { return (phase, nil) }
+            let typed = state.recordTyping(input, isExempt: isExempt)
+            guard state.cancellation == nil, !isExempt else { return (phase, nil, typed) }
             switch phase {
-            case .idle: return (phase, nil)
-            case .awaitingApproval: if input.kind == .pointerMove { return (phase, nil) }
+            case .idle: return (phase, nil, typed)
+            case .awaitingApproval: if input.kind == .pointerMove { return (phase, nil, typed) }
             case .acting: break
             }
             state.cancellation = .userInput
@@ -259,7 +310,7 @@ public final class DispatchGate: Sendable {
             state.inhibition = Inhibition(eventUptimeNanoseconds: input.eventUptimeNanoseconds ?? input.uptimeNanoseconds,
                                           observedUptimeNanoseconds: input.uptimeNanoseconds,
                                           inhibitedUptimeNanoseconds: now())
-            return (phase, state.generation)
+            return (phase, state.generation, typed)
         }
     }
 }

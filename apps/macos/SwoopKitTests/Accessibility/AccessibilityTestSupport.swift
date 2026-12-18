@@ -17,6 +17,8 @@ final class FakeAXBackend: AccessibilityBackend, @unchecked Sendable {
         var readError: AXCallError?
         /// Error returned for reads of one attribute only.
         var attributeErrors: [String: AXCallError] = [:]
+        /// Error returned for reads of the action list only.
+        var actionsError: AXCallError?
         var applyError: AXCallError?
         /// Added to the reported total of array attributes, as when an app
         /// reports more items than it returns.
@@ -187,7 +189,7 @@ final class FakeAXBackend: AccessibilityBackend, @unchecked Sendable {
         record("actions", node)
         return withLock {
             guard let spec = specs[node] else { return .failure(.invalidElement) }
-            if let error = spec.readError { return .failure(error) }
+            if let error = spec.readError ?? spec.actionsError { return .failure(error) }
             return .success(spec.actions)
         }
     }

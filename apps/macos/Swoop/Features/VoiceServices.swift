@@ -122,11 +122,16 @@ enum VoiceText {
         }
     }
 
+    /// Shown with the hands-free control while typing outside Swoop's panel
+    /// can't be observed (Input Monitoring off or not running).
+    static let handsFreeTypingUnwatched =
+        "Without Input Monitoring, Swoop can't tell when you type in other apps, so hands-free keeps listening there. Choose Stop Hands-Free when you're done."
+
     /// Why hands-free ended, or nil when there is nothing worth saying.
     static func conversationEnd(_ end: VoiceConversationEnd) -> String? {
         switch end {
         case .user, .sessionEnded: nil
-        case .typed: "Hands-free stopped because you typed a request."
+        case .typed: "Hands-free stopped because you typed. A spoken request it hadn't handed over yet was discarded."
         case .pushToTalk: "Hands-free stopped because you used push to talk."
         case .noSpeech: "Hands-free stopped because nothing was heard."
         case .failed(let failure): "Hands-free stopped. \(VoiceText.failure(failure))"

@@ -178,6 +178,9 @@ final class SessionController: ObservableObject {
     private var consentCandidate: (request: String, interaction: UInt64)?
     func syncConversation(_ conversation: VoiceConversationController, choosingTarget: Bool, responseID: UInt64) {
         guard let command, !shutDown else { return }
+        self.conversation = conversation
+        // Before hands-free starts, so typing counts from its start.
+        conversation.typingSource = self
         if choosingTarget || command.status.state == .interrupted { conversation.stop(.interrupted) }
         conversation.update(VoiceConversationSession(
             status: command.status, hasApproval: command.approval != nil,
@@ -205,6 +208,16 @@ final class SessionController: ObservableObject {
     /// Set while Swoop itself ends an earlier press's listening, so the new
     /// press's audio is not cancelled with it.
     private var endingStaleListening = false
+    /// The hands-free conversation last synced, so a takeover during a focus
+    /// hand-back can end it at once, before the session is ready again.
+    private weak var conversation: VoiceConversationController?
+    /// The hands-free press and the gate's ``DispatchGate/State/typingRevision``
+    /// when its conversation explicitly started. A key press observed after
+    /// that, in any app and at any point of the conversation (listening,
+    /// working, reading aloud, between turns), ends hands-free and discards
+    /// that press's transcript, even one that arrives late. Never set for the
+    /// hold button or talk shortcut.
+    private var handsFreeTyping: (press: UInt64, revision: UInt64)?
     /// Only the latest start may end the session or report its outcome.
     private var startToken: UInt64 = 0
     private var refreshingAccess = false
@@ -384,11 +397,18 @@ final class SessionController: ObservableObject {
     /// speech never reaches the engine; only listening, release and the
     /// final outcome do.
     func voicePhaseChanged(from old: PushToTalkPhase, to new: PushToTalkPhase) {
-        if case (.idle, .listening) = (old, new) {
+        if case (.idle, .listening(let trigger)) = (old, new) {
             // A new press supersedes everything waiting, including an earlier
             // press's transcript still waiting for the focus hand-back.
             voicePress &+= 1
             endInteraction()
+            // Typing is watched for hands-free turns only: push to talk keeps
+            // its transcript whatever is typed meanwhile. A hands-free turn
+            // counts from the conversation's start, not from this press.
+            handsFreeTyping = trigger == .conversation
+                ? (voicePress, conversation?.typingCountAtStart(of: self) ?? observedTypingCount) : nil
+        } else if case .listening(let trigger) = new, trigger != .conversation {
+            handsFreeTyping = nil
         }
         guard let command, command.status.isActive else { return }
         switch (old, new) {
@@ -436,6 +456,14 @@ final class SessionController: ObservableObject {
             notice = "Swoop wasn't listening when the spoken request finished, so it was discarded. Nothing was done."
             return
         }
+        // Typed over: the notice may not have arrived yet, the gate counted it.
+        guard !typedDuringHandsFree(press) else {
+            endInteraction()
+            conversation?.stop(.typed)
+            command.cancelListening()
+            notice = "You typed while hands-free was on, so the spoken request was discarded. Nothing was done."
+            return
+        }
         let id = beginInteraction()
         let mode = command.status.mode
         lastRequest = transcript.text
@@ -452,6 +480,40 @@ final class SessionController: ObservableObject {
             notice = "The spoken request was cancelled before it could be used. Nothing was done."
         }
     }
+
+    /// A key press was observed while no task was active
+    /// (``CommandSession/onTyping``). Ends hands-free in any phase: a
+    /// listening turn's transcript is discarded, a response being read aloud
+    /// stops, and the microphone never reopens until the user starts
+    /// hands-free again. A request already handed over keeps running. The
+    /// conversation also checks the count itself, so a dropped or late notice
+    /// still stops it before the microphone opens.
+    /// Push to talk, the talk shortcut and Swoop's own panel are unaffected:
+    /// their keys are exempt or never watched.
+    func typingObserved() {
+        guard !shutDown, let conversation, conversation.phase.isOn, conversation.typingSource === self,
+              conversation.typedSinceStart else { return }
+        conversation.stop(.typed)
+    }
+
+    /// Whether a key press was observed since the conversation of hands-free `press` started.
+    private func typedDuringHandsFree(_ press: UInt64) -> Bool {
+        guard let watch = handsFreeTyping, watch.press == press else { return false }
+        return observedTypingCount != watch.revision
+    }
+
+    /// Whether typing outside Swoop's panel can stop hands-free now: only
+    /// while input observation runs (Input Monitoring granted). Otherwise
+    /// only typing in the panel's request field does.
+    var typingStopsHandsFree: Bool { dependencies.takeover?.isReliable == true }
+
+    /// ``VoiceConversationTypingSource``: the gate's count of non-exempt key
+    /// presses (only that a key went down), read without any new observation.
+    var observedTypingCount: UInt64 { dependencies.gate.state.typingRevision }
+
+    /// ``VoiceConversationTypingSource``: the count at an explicit
+    /// hands-free start, forgetting a modifier held from before it.
+    func typingCountForExplicitStart() -> UInt64 { dependencies.gate.typingRevisionForExplicitStart() }
 
     /// Escape in the panel: declines a consent card, or cancels the voice
     /// draft, an approval or running work. Returns false when there is
@@ -546,6 +608,7 @@ final class SessionController: ObservableObject {
         }
         let gate = dependencies.gate
         guard let watch = gate.beginHandBack() else {
+            conversation?.stop(.interrupted)
             notice = "Swoop can't detect the mouse and keyboard right now, so nothing was done. Try again."
             return false
         }
@@ -553,7 +616,12 @@ final class SessionController: ObservableObject {
         let ready = isCurrent(id, mode: mode) && handBack == .ready && gate.handBackIsClear(watch)
         if ready { perform() }
         let clear = gate.endHandBack(watch)
-        guard id == interaction, !shutDown else { return false }
+        guard !shutDown else { return false }
+        // Taken over (input or lost observation), even if the interaction
+        // ended meanwhile: hands-free stops before anything can make the
+        // session ready again, so it never reopens the microphone or reads aloud.
+        if !clear { conversation?.stop(.interrupted) }
+        guard id == interaction else { return false }
         guard clear else {
             if ready { command?.escape() }
             notice = "You used the mouse or keyboard while Swoop was switching back to \(target.applicationName), so nothing was done."
@@ -876,6 +944,7 @@ final class SessionController: ObservableObject {
     private func observe() {
         guard let command else { return }
         command.onDecision = { [weak self] decision in self?.decided(decision) }
+        command.onTyping = { [weak self] in self?.typingObserved() }
         command.onCancelAudio = { [weak self] in
             guard let self, !self.endingStaleListening else { return }
             self.onCancelAudio?()
@@ -1210,3 +1279,5 @@ extension CommandStatus {
         state == .interrupted && canResume && !effectUncertain
     }
 }
+
+extension SessionController: VoiceConversationTypingSource {}

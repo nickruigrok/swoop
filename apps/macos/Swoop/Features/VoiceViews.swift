@@ -172,6 +172,13 @@ struct HandsFreeControl: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if !model.controller.typingStopsHandsFree {
+                // Honest about the limit: only typing in the request field is seen.
+                Label(VoiceText.handsFreeTypingUnwatched, systemImage: "keyboard")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if conversation.canReadBack {
                 Toggle("Read short responses aloud", isOn: $conversation.readsResponsesAloud)
                     .font(.caption)

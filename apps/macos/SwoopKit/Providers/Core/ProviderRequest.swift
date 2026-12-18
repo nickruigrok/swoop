@@ -144,6 +144,14 @@ extension ProviderRequestDraft {
         }
     }
 
+    /// Whether `label` may be described to a provider exactly as it is: the
+    /// element-label rule ``validate()`` enforces. Accessibility labels may
+    /// hold characters this rejects (such as the zero-width joiner in many
+    /// emoji), so the payload omits such a label instead of altering it.
+    static func isDescribableLabel(_ label: String) -> Bool {
+        label.count <= ProviderRequestLimits.elementLabelCharacters && !hasControlCharacters(label)
+    }
+
     /// Rejects anything malformed instead of truncating it.
     func validate() throws(ProviderFailure) {
         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -161,8 +169,7 @@ extension ProviderRequestDraft {
             guard Self.isValidID(element.id), elementIDs.insert(element.id).inserted,
                   (1...32).contains(element.role.count),
                   element.role.unicodeScalars.allSatisfy({ CharacterSet.letters.contains($0) && $0.isASCII }),
-                  (element.label?.count ?? 0) <= ProviderRequestLimits.elementLabelCharacters,
-                  !Self.hasControlCharacters(element.label ?? "") else { throw .invalidRequest(.elements) }
+                  element.label.map(Self.isDescribableLabel) ?? true else { throw .invalidRequest(.elements) }
         }
         guard userTexts.count <= ProviderRequestLimits.userTextCount else { throw .invalidRequest(.userText) }
         var textIDs = Set<String>()

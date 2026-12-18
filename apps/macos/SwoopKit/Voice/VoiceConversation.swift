@@ -111,6 +111,20 @@ public protocol VoiceReadback: AnyObject {
     func stop()
 }
 
+/// Typing the session observed outside Swoop's panel, read by hands-free
+/// whenever it is about to open the microphone, read aloud or go on to the
+/// next turn, so typing ends the conversation even when the session's notice
+/// of it was dropped or has not arrived yet. Only a count: never which key.
+@MainActor
+public protocol VoiceConversationTypingSource: AnyObject {
+    /// Non-exempt key presses observed so far. Changes only when another one is observed.
+    var observedTypingCount: UInt64 { get }
+    /// ``observedTypingCount`` for a conversation the user explicitly starts
+    /// now. In the same step, a modifier still held from before the start
+    /// stops being a pending press, so letting it go is not typing.
+    func typingCountForExplicitStart() -> UInt64
+}
+
 /// Timing for hands-free turns.
 public struct VoiceConversationConfiguration: Sendable, Equatable {
     /// A turn with no speech at all ends hands-free after this long.
@@ -152,6 +166,12 @@ public struct VoiceConversationConfiguration: Sendable, Equatable {
 ///   by itself: no speech within the listening timeout, any failure, Cancel,
 ///   typing, a push-to-talk press (which takes the microphone at once), a
 ///   takeover, loss of voice, or the end of the session.
+/// - Typing counts from the explicit start until hands-free ends: while a
+///   turn listens, while its request runs, while an approval waits, while a
+///   response is read aloud and in the pause between turns. The
+///   ``typingSource`` count is compared with its value at the start before
+///   every turn opens the microphone, before and after reading aloud and on
+///   every session update.
 @MainActor
 public final class VoiceConversationController: ObservableObject {
     @Published public private(set) var phase: VoiceConversationPhase = .off
@@ -168,6 +188,17 @@ public final class VoiceConversationController: ObservableObject {
         }
     }
 
+    /// The session whose observed typing ends this conversation, bound by
+    /// that session before it starts hands-free. Without one, only an
+    /// explicit ``stop(_:)`` with ``VoiceConversationEnd/typed`` ends it for typing.
+    public weak var typingSource: (any VoiceConversationTypingSource)? {
+        didSet {
+            guard typingSource !== oldValue else { return }
+            // A new source counts from now; nothing it saw before applies.
+            typingBaseline = phase.isOn ? typingSource.map(Self.baseline) : nil
+        }
+    }
+
     public let pushToTalk: PushToTalkController
     public let configuration: VoiceConversationConfiguration
     private let scheduler: any VoiceScheduler
@@ -180,6 +211,9 @@ public final class VoiceConversationController: ObservableObject {
     /// The response shown when the turn opened the microphone: never read.
     private var responseBaseline: UInt64?
     private var readbackToken: UInt64 = 0
+    /// ``typingSource``'s count when hands-free started. Kept after it ends,
+    /// so a late transcript from its last turn can still be checked.
+    private var typingBaseline: (source: ObjectIdentifier, count: UInt64)?
     private var listenWork: (any VoiceScheduledWork)?
     private var utteranceWork: (any VoiceScheduledWork)?
     private var gapWork: (any VoiceScheduledWork)?
@@ -211,6 +245,30 @@ public final class VoiceConversationController: ObservableObject {
     /// Whether responses can be read aloud at all.
     public var canReadBack: Bool { readback != nil }
 
+    /// `source`'s typing count when this conversation last started, if it
+    /// was bound then. A turn's transcript is discarded if the count changed.
+    public func typingCountAtStart(of source: any VoiceConversationTypingSource) -> UInt64? {
+        guard let typingBaseline, typingBaseline.source == ObjectIdentifier(source) else { return nil }
+        return typingBaseline.count
+    }
+
+    /// Whether ``typingSource`` observed typing since this conversation last started.
+    public var typedSinceStart: Bool {
+        guard let typingSource, let start = typingCountAtStart(of: typingSource) else { return false }
+        return typingSource.observedTypingCount != start
+    }
+
+    private static func baseline(_ source: any VoiceConversationTypingSource) -> (source: ObjectIdentifier, count: UInt64) {
+        (ObjectIdentifier(source), source.observedTypingCount)
+    }
+
+    /// Ends hands-free if typing was observed since it started. True when it did.
+    private func stopIfTyped() -> Bool {
+        guard phase.isOn, typedSinceStart else { return false }
+        stop(.typed)
+        return true
+    }
+
     // MARK: User actions
 
     /// Starts hands-free from an explicit user action. Refused while voice
@@ -228,6 +286,9 @@ public final class VoiceConversationController: ObservableObject {
         awaitingResponse = false
         responseBaseline = nil
         gapElapsed = true
+        // Only typing after this explicit start ends this conversation,
+        // including letting go of a modifier pressed before it.
+        typingBaseline = typingSource.map { (ObjectIdentifier($0), $0.typingCountForExplicitStart()) }
         phase = .waiting
         advance()
         return true
@@ -259,9 +320,11 @@ public final class VoiceConversationController: ObservableObject {
         finishReadback(readbackToken)
     }
 
-    /// Session end or hand-over: stops and forgets the last reason.
+    /// Session end or hand-over: stops and forgets the last reason and the session.
     public func reset() {
         stop(.sessionEnded)
+        typingSource = nil
+        typingBaseline = nil
         session = VoiceConversationSession()
         readsResponsesAloud = false
         lastEnd = nil
@@ -271,6 +334,8 @@ public final class VoiceConversationController: ObservableObject {
     /// The session's readiness changed. Opens the next turn when it can.
     public func update(_ session: VoiceConversationSession) {
         self.session = session
+        // Typing whose notice never came still ends hands-free, also while reading aloud.
+        if stopIfTyped() { return }
         advance()
     }
 
@@ -282,6 +347,7 @@ public final class VoiceConversationController: ObservableObject {
         case .off, .listening, .finishing, .speaking: return
         }
         guard gapElapsed else { return }
+        if stopIfTyped() { return }
         if session.awaitingApproval {
             phase = .awaitingApproval
             return
@@ -301,6 +367,8 @@ public final class VoiceConversationController: ObservableObject {
     }
 
     private func beginTurn() {
+        // Never open the microphone after typing, even if its notice is late.
+        if stopIfTyped() { return }
         heardSpeech = false
         responseBaseline = session.response?.id
         phase = .listening
@@ -357,6 +425,8 @@ public final class VoiceConversationController: ObservableObject {
         if preemptedBy != nil { return stop(.pushToTalk) }
         switch outcome {
         case .transcript:
+            // Typed over: the session discards this transcript too.
+            if stopIfTyped() { return }
             completedTurns += 1
             awaitingResponse = true
             waitForNextTurn()
@@ -398,6 +468,7 @@ public final class VoiceConversationController: ObservableObject {
         readbackToken &+= 1
         readbackWork?.cancel()
         readbackWork = nil
+        if stopIfTyped() { return }
         waitForNextTurn()
     }
 
