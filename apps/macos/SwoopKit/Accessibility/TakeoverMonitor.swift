@@ -131,7 +131,12 @@ public protocol InputEventSource: AnyObject, Sendable {
 /// What the monitor tells its owner, in order.
 public enum TakeoverSignal: Sendable, Equatable {
     /// Input observed while a task is active. Forward it to the core (`submit_input`).
-    case input(ObservedInput)
+    /// `generation` is the gate generation the input arrived in, read in the
+    /// same lock acquisition that decided whether it cancelled that
+    /// generation: signals are read late (and may be dropped), so the owner
+    /// can tell an input observed for work that has since ended from one
+    /// observed for the work it is running now.
+    case input(ObservedInput, generation: UInt64)
     /// The native gate cancelled `generation`. Report the interruption to the core.
     case cancelled(generation: UInt64, reason: DispatchGate.CancellationReason)
     /// A non-exempt key press while no task is active (the gate is idle, as
@@ -156,7 +161,10 @@ public enum TakeoverSignal: Sendable, Equatable {
 /// pointer), events positively identified as posted by Swoop (it posts none)
 /// and whatever the optional `exemption` predicate accepts (for example the
 /// talk shortcut's release). Caller-exempted events are not forwarded, because
-/// the core does not know the predicate. Stop and Escape cancel through
+/// the core does not know the predicate. Non-exempt pointer travel the gate
+/// allowed while awaiting approval is not forwarded either: it was decided as
+/// it was observed, and its late signal must not interrupt the work an Approve
+/// started in the same generation. Stop and Escape cancel through
 /// ``DispatchGate/cancel(_:)`` directly. Everything else, including events
 /// whose destination or origin is unknown, yields to the user.
 ///
@@ -309,14 +317,19 @@ public final class TakeoverMonitor: Sendable {
         let input = Self.classify(raw, ownProcessID: ownProcessID, targetProcessID: target)
         let callerExempt = exemption?(input) ?? false
         let exempt = input.destination == .swoopPanel || input.provenance == .selfGenerated || callerExempt
-        let (phase, cancelled, typed) = gate.handleInput(input, isExempt: exempt, now: clock)
+        let (phase, generation, cancelled, typed) = gate.handleInput(input, isExempt: exempt, now: clock)
         if let cancelled {
             continuation.yield(.cancelled(generation: cancelled, reason: .userInput))
         }
         if phase == .idle, typed { continuation.yield(.typing) }
+        // Pointer travel the gate allowed while awaiting approval is never a
+        // takeover. Its signal is read late, possibly after Approve moved the
+        // same generation to acting, where the core would interrupt: decide
+        // here, from the phase it was observed in, and never forward it.
+        if phase == .awaitingApproval, input.kind == .pointerMove, !exempt { return }
         // The core does not know the caller's predicate: forwarding would interrupt there.
         guard phase != .idle, !callerExempt, shouldForward(input, force: cancelled != nil) else { return }
-        continuation.yield(.input(input))
+        continuation.yield(.input(input, generation: generation))
     }
 
     /// Coalesces pointer travel. The input that cancelled a generation is always forwarded.

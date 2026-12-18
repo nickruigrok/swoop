@@ -286,23 +286,38 @@ public final class DispatchGate: Sendable {
         }
     }
 
+    /// The check at the provider send boundary: whether work of `generation`
+    /// may still leave Swoop. True only while `generation` is the gate's
+    /// current generation, it was not cancelled and the session did not end.
+    /// Unlike ``refusal(forGeneration:)`` it ignores the phase (a send follows
+    /// an approval or a text review) and does not need reliable observation
+    /// (losing it cancels the generation anyway). Unlike
+    /// ``cancellation(forGeneration:)`` a generation that was cancelled and
+    /// then superseded by a newer one stays refused. Never blocks.
+    public func permitsRemoteSend(forGeneration generation: UInt64) -> Bool {
+        lock.withLock { state in
+            !state.isEnded && state.generation == generation && state.cancellation == nil
+        }
+    }
+
     /// The observer's decision, as one atomic step: while acting, any
     /// non-exempt input cancels; while awaiting approval, any non-exempt input
     /// except pointer travel cancels (the core's `input` rule). Returns the
     /// phase the input arrived in and the generation it cancelled, if any,
-    /// from the same lock acquisition. A watched focus hand-back follows the
-    /// awaiting-approval rule, whatever the phase. A non-exempt key press also
-    /// advances ``State/typingRevision``, whatever the phase (`typed`).
+    /// from the same lock acquisition, with the generation the input arrived
+    /// in (whether or not it cancelled it). A watched focus hand-back follows
+    /// the awaiting-approval rule, whatever the phase. A non-exempt key press
+    /// also advances ``State/typingRevision``, whatever the phase (`typed`).
     func handleInput(_ input: ObservedInput, isExempt: Bool, now: @Sendable () -> UInt64)
-        -> (phase: Phase, cancelled: UInt64?, typed: Bool) {
+        -> (phase: Phase, generation: UInt64, cancelled: UInt64?, typed: Bool) {
         lock.withLock { state in
-            let phase = state.phase
+            let phase = state.phase, generation = state.generation
             if !isExempt, input.kind != .pointerMove { state.recordTakeover() }
             let typed = state.recordTyping(input, isExempt: isExempt)
-            guard state.cancellation == nil, !isExempt else { return (phase, nil, typed) }
+            guard state.cancellation == nil, !isExempt else { return (phase, generation, nil, typed) }
             switch phase {
-            case .idle: return (phase, nil, typed)
-            case .awaitingApproval: if input.kind == .pointerMove { return (phase, nil, typed) }
+            case .idle: return (phase, generation, nil, typed)
+            case .awaitingApproval: if input.kind == .pointerMove { return (phase, generation, nil, typed) }
             case .acting: break
             }
             state.cancellation = .userInput
@@ -310,7 +325,7 @@ public final class DispatchGate: Sendable {
             state.inhibition = Inhibition(eventUptimeNanoseconds: input.eventUptimeNanoseconds ?? input.uptimeNanoseconds,
                                           observedUptimeNanoseconds: input.uptimeNanoseconds,
                                           inhibitedUptimeNanoseconds: now())
-            return (phase, state.generation, typed)
+            return (phase, generation, generation, typed)
         }
     }
 }

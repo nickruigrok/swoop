@@ -162,7 +162,7 @@ struct TakeoverMonitorTests {
 
         let signals = await collect(monitor, count: 2)
         #expect(signals.first == .cancelled(generation: 9, reason: .userInput))
-        #expect(signals.last == .input(ObservedInput(kind: .pointerMove, destination: .unknown, provenance: .physical, isRelease: false, uptimeNanoseconds: 1)))
+        #expect(signals.last == .input(ObservedInput(kind: .pointerMove, destination: .unknown, provenance: .physical, isRelease: false, uptimeNanoseconds: 1), generation: 9))
     }
 
     @Test("Every kind cancels while acting when aimed at the target, another app or an unknown destination, or of unknown origin")
@@ -199,7 +199,7 @@ struct TakeoverMonitorTests {
         #expect(gate.refusal(forGeneration: 1) == .cancelled)
     }
 
-    @Test("Awaiting approval forwards input to the core without cancelling; idle forwards no input, only the typing notice")
+    @Test("A panel click reaches the core during approval without cancelling it. Idle typing sends only a notice.")
     func approvalAndIdle() async {
         let gate = DispatchGate()
         let source = FakeAXInputSource()
@@ -217,7 +217,7 @@ struct TakeoverMonitorTests {
         monitor = nil  // finishes the stream, so a missing signal fails instead of hanging
         var signals: [TakeoverSignal] = []
         for await signal in stream { signals.append(signal) }
-        #expect(Array(signals.dropLast()) == [.typing, .input(ObservedInput(kind: .pointerButton, destination: .swoopPanel, provenance: .physical, isRelease: false, uptimeNanoseconds: 2))])
+        #expect(Array(signals.dropLast()) == [.typing, .input(ObservedInput(kind: .pointerButton, destination: .swoopPanel, provenance: .physical, isRelease: false, uptimeNanoseconds: 2), generation: 2)])
         #expect(signals.last == .cancelled(generation: 2, reason: .observationLost))
     }
 
@@ -259,7 +259,7 @@ struct TakeoverMonitorTests {
         for await signal in stream { signals.append(signal) }
         let typing = signals.filter { $0 == .typing }.count
         #expect(typing == 4)
-        #expect(!signals.contains { if case .input(let i) = $0 { i.uptimeNanoseconds < 11 } else { false } }, "nothing forwarded while idle")
+        #expect(!signals.contains { if case .input(let i, _) = $0 { i.uptimeNanoseconds < 11 } else { false } }, "nothing forwarded while idle")
         #expect(signals.contains(.cancelled(generation: 1, reason: .userInput)))
     }
 
@@ -359,7 +359,7 @@ struct TakeoverMonitorTests {
         source.send(raw(.key, to: own, at: 4_000))
         source.send(raw(.pointerMove, to: own, at: 5_000))
         let signals = await collect(monitor, count: 3)
-        #expect(signals.map { signal -> UInt64 in if case .input(let i) = signal { i.uptimeNanoseconds } else { 0 } } == [1_000, 4_000, 5_000])
+        #expect(signals.map { signal -> UInt64 in if case .input(let i, _) = signal { i.uptimeNanoseconds } else { 0 } } == [1_000, 4_000, 5_000])
     }
 
     @Test("Losing observation cancels active work, reports it and never resumes silently")
@@ -494,7 +494,7 @@ extension TakeoverMonitorTests {
         #expect(gate.state.cancellation == nil)
         #expect(gate.arm(generation: 3, phase: .acting), "approval proceeds")
         let signals = await collect(monitor, count: 3)
-        #expect(signals.allSatisfy { if case .input(let i) = $0 { i.destination == .swoopPanel } else { false } })
+        #expect(signals.allSatisfy { if case .input(let i, _) = $0 { i.destination == .swoopPanel } else { false } })
 
         // A click whose target the window server did not annotate still yields to the user.
         let unknownGate = DispatchGate()
@@ -507,7 +507,7 @@ extension TakeoverMonitorTests {
         #expect(EventTapInputSource.tapLocation == .cgAnnotatedSessionEventTap, "the tap sees target annotations")
     }
 
-    @Test("Caller-exempted input is not forwarded; the input that cancels is always forwarded, even within the coalescing window")
+    @Test("Caller-exempted input and allowed approval travel are not forwarded; the input that cancels is always forwarded, even within the coalescing window")
     func forwarding() async {
         let gate = DispatchGate()
         let source = FakeAXInputSource()
@@ -517,16 +517,53 @@ extension TakeoverMonitorTests {
         monitor!.start(targetProcessID: target)
         gate.arm(generation: 1, phase: .awaitingApproval)
         source.send(raw(.key, release: true, to: target, at: 1_000))   // exempt: neither cancels nor forwarded
-        source.send(raw(.pointerMove, to: target, at: 2_000))           // forwarded, allowed
-        gate.arm(generation: 1, phase: .acting)
+        source.send(raw(.pointerMove, to: target, at: 2_000))           // allowed: decided here, not forwarded
+        #expect(gate.state.cancellation == nil)
+        gate.arm(generation: 1, phase: .acting)                         // Approve: same generation, now acting
         source.send(raw(.pointerMove, to: target, at: 3_000))           // 1 µs later: cancels, must be forwarded
+        #expect(gate.state.cancellation == .userInput)
+        gate.arm(generation: 2, phase: .acting)
+        source.send(raw(.pointerMove, to: target, at: 4_000))           // 1 µs after a forwarded move: cancels, forwarded
         #expect(gate.state.cancellation == .userInput)
 
         monitor = nil  // finishes the stream, so a missing signal fails instead of hanging
         var signals: [TakeoverSignal] = []
         for await signal in stream { signals.append(signal) }
-        let move = { (t: UInt64) in TakeoverSignal.input(ObservedInput(kind: .pointerMove, destination: .target, provenance: .physical, isRelease: false, uptimeNanoseconds: t)) }
-        #expect(signals == [move(2_000), .cancelled(generation: 1, reason: .userInput), move(3_000)])
+        let move = { (t: UInt64, g: UInt64) in TakeoverSignal.input(ObservedInput(kind: .pointerMove, destination: .target, provenance: .physical, isRelease: false, uptimeNanoseconds: t), generation: g) }
+        #expect(signals == [.cancelled(generation: 1, reason: .userInput), move(3_000, 1),
+                            .cancelled(generation: 2, reason: .userInput), move(4_000, 2)])
+    }
+
+    @Test("Every forwarded input carries the gate generation it arrived in, read with the cancellation decision")
+    func forwardedGeneration() async {
+        let gate = DispatchGate()
+        let source = FakeAXInputSource()
+        var monitor: TakeoverMonitor? = TakeoverMonitor(source: source, gate: gate, ownProcessID: own)
+        let stream = monitor!.signals
+        monitor!.start(targetProcessID: target)
+        gate.arm(generation: 4, phase: .awaitingApproval)
+        source.send(raw(.pointerMove, to: target, at: 1_000))           // allowed for 4: not forwarded
+        source.send(raw(.pointerMove, to: own, at: 1_500))              // panel: forwarded for 4, allowed
+        source.send(raw(.pointerButton, to: target, at: 2_000))         // cancels 4
+        source.send(raw(.pointerButton, to: target, at: 3_000))         // 4 is idle now: not forwarded
+        gate.disarm(generation: 5)
+        gate.arm(generation: 6, phase: .acting)
+        source.send(raw(.pointerButton, to: own, at: 4_000))            // panel: forwarded for 6, allowed
+        source.send(raw(.key, to: target, at: 5_000))                   // cancels 6
+
+        monitor = nil  // finishes the stream, so a missing signal fails instead of hanging
+        var signals: [TakeoverSignal] = []
+        for await signal in stream { signals.append(signal) }
+        let input = { (kind: ObservedInputKind, destination: ObservedInputDestination, t: UInt64, generation: UInt64) in
+            TakeoverSignal.input(ObservedInput(kind: kind, destination: destination, provenance: .physical, isRelease: false,
+                                               uptimeNanoseconds: t), generation: generation)
+        }
+        #expect(signals == [
+            input(.pointerMove, .swoopPanel, 1_500, 4),
+            .cancelled(generation: 4, reason: .userInput), input(.pointerButton, .target, 2_000, 4),
+            input(.pointerButton, .swoopPanel, 4_000, 6),
+            .cancelled(generation: 6, reason: .userInput), input(.key, .target, 5_000, 6),
+        ])
     }
 
     @Test("Takeover latency is measured from the event's own timestamp to gate inhibition")

@@ -129,12 +129,18 @@ public final class URLSessionProviderTransport: ProviderHTTPTransport {
     /// With an `observer`, a delegate attached to this request's task alone
     /// reports when the request was handed to URLSession, upload progress and
     /// when the response headers arrived. The delegate refuses redirects too.
+    /// The observer's send admission is asked here once more, synchronously
+    /// and immediately before URLSession gets the request, so nothing that
+    /// happened since the adapter asked (the hop into this call included) is
+    /// missed.
     public func send(_ request: URLRequest, observer: ProviderTransferObserver?) async throws(ProviderFailure)
         -> ProviderHTTPResponse {
         guard request.url?.scheme == "https" else { throw .invalidRequest(.payload) }
         let delegate = observer.map { TransferTaskDelegate(observer: $0, knownBodyBytes: Int64(request.httpBody?.count ?? 0)) }
         let bytes: URLSession.AsyncBytes
         let response: URLResponse
+        try Task.checkCancellation(or: .cancelled)
+        try observer?.admitSend()
         observer?.markRequestStarted()
         do {
             (bytes, response) = try await session.bytes(for: request, delegate: delegate)

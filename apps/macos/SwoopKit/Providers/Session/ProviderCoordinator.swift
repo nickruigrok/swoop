@@ -259,7 +259,16 @@ public actor ProviderCoordinator {
     /// those bytes. Everything is checked again immediately before the bytes
     /// leave: generation, the exact payload, its expiry, the selection and its
     /// verified capabilities, and the complete consent grant.
-    public func submit(_ prepared: PreparedProviderRequest, approval: PreviewApproval? = nil) async -> ProviderSubmissionResult {
+    ///
+    /// `admission` is the caller's own synchronous check (a session asks its
+    /// dispatch gate whether the task was taken over). It is asked before
+    /// adapter resolution, again after it, and at every send boundary after
+    /// that: before the adapter gets the body, after its credential lookup
+    /// and in the transport right before the HTTP stack gets the request. A
+    /// refusal before the transfer starts also drops exactly this prepared
+    /// payload (no generation change: newer work and consent are untouched).
+    public func submit(_ prepared: PreparedProviderRequest, approval: PreviewApproval? = nil,
+                       admission: ProviderSendAdmission? = nil) async -> ProviderSubmissionResult {
         let submitted = clock.now()
         var timing = ProviderTiming(bodyBytes: prepared.body.count)
         var usage: ProviderTokenUsage?
@@ -272,6 +281,7 @@ public actor ProviderCoordinator {
         }
 
         if Task.isCancelled { return finish(.failure(.cancelled)) }
+        if let refusal = callerRefusal(prepared, admission) { return finish(.failure(refusal)) }
         if let failure = admissionFailure(prepared, approval: approval) { return finish(.failure(failure)) }
         guard let connection, let pending else { return finish(.failure(.superseded)) }
         timing.preparation = pending.preparation
@@ -284,6 +294,8 @@ public actor ProviderCoordinator {
         let resolved = await withTaskCancellationHandler { await lookup.value } onCancel: { lookup.cancel() }
         if inFlight?.id == request.id { inFlight = nil }
         guard request.generation == generation else { return finish(.failure(.superseded)) }
+        // A takeover discards the prepared bytes even if lookup failed or timed out.
+        if let refusal = callerRefusal(prepared, admission) { return finish(.failure(refusal)) }
         guard case .success(let resolvedAdapter) = resolved else {
             if case .failure(let failure) = resolved { return finish(.failure(failure)) }
             return finish(.failure(.cancelled))
@@ -302,10 +314,12 @@ public actor ProviderCoordinator {
         let clock = clock
         let body = prepared.body
         // One observer per transfer: a late or concurrent transfer reports only to its own.
-        // The adapter asks it immediately before the bytes leave, after its
-        // credential lookup, so a slow lookup cannot send an expired approval.
+        // It is asked before the adapter gets the body, by the adapter after
+        // its credential lookup and by the transport before the HTTP stack
+        // gets the request, so a slow lookup cannot send an expired approval
+        // or work the caller's admission no longer allows.
         let observer = ProviderTransferObserver(clock: clock)
-        observer.limitSend(approvalExpires: approvalExpires, deadline: deadline)
+        observer.limitSend(approvalExpires: approvalExpires, deadline: deadline, admission: admission)
         let task = Task { await Self.race(adapter: adapter, body: body, observer: observer, clock: clock, deadline: deadline) }
         let cancel: @Sendable () -> Void = {
             observer.seal()
@@ -332,6 +346,15 @@ public actor ProviderCoordinator {
             if case .success = result { timing.validatedProposal = validated - min(validated, started) }
             return finish(result)
         }
+    }
+
+    /// The caller's refusal, if its admission refuses now. The caller's work
+    /// is over, so exactly `prepared` is dropped if it is still the prepared
+    /// payload; nothing else changes.
+    private func callerRefusal(_ prepared: PreparedProviderRequest, _ admission: ProviderSendAdmission?) -> ProviderFailure? {
+        guard let refusal = admission?() else { return nil }
+        discardPrepared(prepared)
+        return refusal
     }
 
     /// Why `prepared` may not be sent now, or `nil` if it may.
@@ -400,7 +423,12 @@ public actor ProviderCoordinator {
     static func race(adapter: any ProviderAdapter, body: Data, observer: ProviderTransferObserver? = nil,
                      clock: any ProviderClock, deadline: UInt64) async -> Result<String, ProviderFailure> {
         await race(clock: clock, deadline: deadline, observer: observer) { () throws(ProviderFailure) in
-            if let observer { return try await adapter.complete(body: body, observer: observer) }
+            if let observer {
+                // Every adapter is admitted here, also one that never asks the
+                // observer itself (a custom or scripted adapter).
+                try observer.admitSend()
+                return try await adapter.complete(body: body, observer: observer)
+            }
             return try await adapter.complete(body: body)
         }
     }

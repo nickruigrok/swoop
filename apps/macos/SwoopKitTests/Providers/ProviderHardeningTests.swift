@@ -188,7 +188,10 @@ struct CoordinatorConsentBindingTests {
         // Moving consent to another target cancels a request that is already running.
         let running = try await coordinator.prepare(ProposalFixtures.draft(), targetToken: target)
         let submission = Task { await coordinator.submit(running) }
-        #expect(await eventually { await coordinator.state.inFlightRequestID != nil })
+        // The coordinator marks the request in flight before the adapter receives it.
+        // Wait for the scripted response delay so revocation tests a started send.
+        let responseDeadline = clock.deadline(after: .seconds(2))
+        try #require(await eventually { clock.hasSleeper(until: responseDeadline) })
         try await coordinator.grantConsent(targetToken: "session-1/window-78", allowsImages: true)
         #expect(await submission.value.result.failure == .superseded)
         clock.advance(by: .seconds(2))
@@ -1101,5 +1104,237 @@ struct VerificationSendGuardTests {
         #expect(outcome == .timedOut)
         #expect(transport.requests.isEmpty, "the test request left after its deadline")
         #expect(await accounts.snapshot.verifiedModels.isEmpty)
+    }
+}
+
+// MARK: - The caller's send admission (dispatch gate)
+
+/// A bearer token that is handed out only once `gate` opens, like a slow
+/// keychain read or a plan token refresh.
+private struct HeldTokens: BearerTokenSource {
+    let gate: ProviderTestGate
+    func bearerToken() async throws(ProviderFailure) -> SecretToken {
+        await gate.wait()
+        return SecretToken("sk-synthetic-held")
+    }
+}
+
+/// Answers every request with an empty event stream and counts the requests
+/// URLSession actually started. In process: nothing reaches the network.
+final class AdmissionCountingProtocol: URLProtocol, @unchecked Sendable {
+    private static let started = OSAllocatedUnfairLock(initialState: 0)
+    static var requests: Int { started.withLock { $0 } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.started.withLock { $0 += 1 }
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": "text/event-stream"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+/// A takeover is seen at every send boundary through the dispatch gate itself,
+/// with no signal or cancellation reaching the coordinator: before and after
+/// adapter resolution, before the adapter gets the body, after its credential
+/// lookup and in the transport right before URLSession gets the request.
+@Suite("A send is admitted only while the caller's dispatch gate allows it", .serialized)
+struct CallerAdmissionTests {
+    let target = "session-1/window-77"
+
+    private func setUp(clock: any ProviderClock = SystemProviderClock(), _ resolver: @escaping ProviderCoordinator.AdapterResolver)
+        -> (ProviderCoordinator, ProviderConnection, ModelSelection) {
+        let connection = ProviderConnection(kind: .scripted, label: "Test")
+        let selection = ModelSelection(connectionID: connection.id, modelID: ModelID("model-a")!, capabilities: ModelCapabilities(
+            structuredProposals: .verified(on: Date(timeIntervalSince1970: 0)), imageInput: .verified(on: Date(timeIntervalSince1970: 0))))
+        return (ProviderCoordinator(clock: clock, adapter: resolver), connection, selection)
+    }
+
+    /// A gate acting for `generation`, as a session arms it for a request.
+    private func actingGate(_ generation: UInt64) -> DispatchGate {
+        let gate = DispatchGate()
+        gate.setInputObservationReliable(true)
+        gate.arm(generation: generation, phase: .acting)
+        return gate
+    }
+
+    private func admission(_ gate: DispatchGate, _ generation: UInt64) -> ProviderSendAdmission {
+        { gate.permitsRemoteSend(forGeneration: generation) ? nil : .cancelled }
+    }
+
+    /// The input observer's takeover (it cancels the gate on its own thread),
+    /// applied to the gate alone: no signal reaches anyone. With
+    /// `supersede`, a newer generation is armed afterwards, so the cancelled
+    /// generation is no longer the gate's current one.
+    private func takeOver(_ gate: DispatchGate, supersede: Bool) {
+        #expect(gate.cancel(.userInput) != nil)
+        if supersede {
+            gate.arm(generation: gate.state.generation + 1, phase: .awaitingApproval)
+            #expect(gate.cancellation(forGeneration: 1) == nil, "a superseded generation reads as not cancelled")
+        }
+    }
+
+    @Test("A takeover during adapter resolution sends nothing, drops exactly that payload and keeps consent",
+          arguments: [false, true], [false, true])
+    func takeoverDuringResolution(image: Bool, supersede: Bool) async throws {
+        let held = ProviderTestGate()
+        defer { held.open() }
+        let provider = ScriptedProvider(steps: [.respond(ProposalFixtures.focusSearch)], repeatsLastStep: true)
+        let (coordinator, connection, selection) = setUp { _ in
+            await held.wait()
+            return provider
+        }
+        await coordinator.select(connection, selection)
+        try await coordinator.grantConsent(targetToken: target, allowsImages: true)
+        let gate = actingGate(1)
+        let prepared = try await coordinator.prepare(ProposalFixtures.draft(image: image ? ProposalFixtures.syntheticImage : nil),
+                                                     targetToken: target)
+        #expect(prepared.containsImage == image)
+        let generation = await coordinator.generation
+        let approval = image ? prepared.approve() : nil, admitted = admission(gate, 1)
+        let submission = Task { await coordinator.submit(prepared, approval: approval, admission: admitted) }
+        try #require(await eventually { held.arrivals == 1 })
+        takeOver(gate, supersede: supersede)
+        held.open()
+        #expect(await submission.value.result.failure == .cancelled)
+        #expect(!held.expired)
+        #expect(await provider.receivedBodies.isEmpty, "nothing left after the takeover")
+        let state = await coordinator.state
+        #expect(state.pendingRequestID == nil, "the taken-over payload does not linger")
+        #expect(state.inFlightRequestID == nil)
+        #expect(state.consent != nil, "a takeover never withdraws consent")
+        #expect(state.generation == generation, "no newer work is cancelled")
+
+        // The next request, under the gate's next generation, is sent once.
+        let nextGeneration = gate.state.generation + 1
+        gate.arm(generation: nextGeneration, phase: .acting)
+        let next = try await coordinator.prepare(ProposalFixtures.draft(image: image ? ProposalFixtures.syntheticImage : nil),
+                                                 targetToken: target)
+        let result = await coordinator.submit(next, approval: image ? next.approve() : nil,
+                                              admission: admission(gate, nextGeneration))
+        #expect(result.result.failure == nil)
+        #expect(await provider.receivedBodies.count == 1)
+    }
+
+    @Test("Takeover discards the payload even when adapter lookup times out or returns no adapter",
+          arguments: [false, true])
+    func takeoverDuringFailedLookup(timeout: Bool) async throws {
+        let clock = ManualProviderClock()
+        let held = ProviderTestGate()
+        defer { held.open() }
+        let (coordinator, connection, selection) = setUp(clock: clock) { _ in
+            await held.wait()
+            return nil
+        }
+        await coordinator.select(connection, selection)
+        try await coordinator.grantConsent(targetToken: target, allowsImages: true)
+        let prepared = try await coordinator.prepare(ProposalFixtures.draft(image: ProposalFixtures.syntheticImage),
+                                                     targetToken: target)
+        let gate = actingGate(1)
+        let admitted = admission(gate, 1)
+        let submission = Task { await coordinator.submit(prepared, approval: prepared.approve(), admission: admitted) }
+        try #require(await eventually { held.arrivals == 1 })
+        takeOver(gate, supersede: false)
+        if timeout { clock.advance(by: ProviderRequestLimits.defaultDeadline) }
+        held.open()
+        #expect(await submission.value.result.failure == .cancelled)
+        let state = await coordinator.state
+        #expect(state.pendingRequestID == nil)
+        #expect(state.inFlightRequestID == nil)
+        #expect(state.consent != nil)
+    }
+
+    @Test("A refusal before resolution drops only that payload; a newer prepared payload is kept and sent")
+    func refusalKeepsNewerPayload() async throws {
+        let provider = ScriptedProvider(steps: [.respond(ProposalFixtures.focusSearch)], repeatsLastStep: true)
+        let (coordinator, connection, selection) = setUp { _ in provider }
+        await coordinator.select(connection, selection)
+        try await coordinator.grantConsent(targetToken: target, allowsImages: false)
+        let gate = actingGate(1)
+        let stale = try await coordinator.prepare(ProposalFixtures.draft(), targetToken: target)
+        takeOver(gate, supersede: true)
+        let newer = try await coordinator.prepare(ProposalFixtures.draft(), targetToken: target)
+        #expect(await coordinator.submit(stale, admission: admission(gate, 1)).result.failure != nil)
+        #expect(await coordinator.state.pendingRequestID == newer.request.id, "the newer payload is untouched")
+        #expect(await coordinator.submit(newer, admission: admission(gate, gate.state.generation)).result.failure == nil)
+        #expect(await provider.receivedBodies.count == 1)
+    }
+
+    @Test("A takeover during the credential lookup sends nothing, even through a transport that reports nothing",
+          arguments: [false, true])
+    func takeoverDuringCredentialLookup(supersede: Bool) async throws {
+        let held = ProviderTestGate()
+        defer { held.open() }
+        let transport = ScriptedTransport { _ throws(ProviderFailure) in HTTPFixtures.completed(text: ProposalFixtures.focusSearch) }
+        let adapter = OpenAIResponsesAdapter(transport: transport, tokens: HeldTokens(gate: held))
+        let (coordinator, connection, selection) = setUp { _ in adapter }
+        await coordinator.select(connection, selection)
+        try await coordinator.grantConsent(targetToken: target, allowsImages: false)
+        let gate = actingGate(1)
+        let prepared = try await coordinator.prepare(ProposalFixtures.draft(), targetToken: target)
+        let admitted = admission(gate, 1)
+        let submission = Task { await coordinator.submit(prepared, admission: admitted) }
+        try #require(await eventually { held.arrivals == 1 })
+        #expect(await coordinator.state.pendingRequestID == nil, "the transfer had started: the payload is consumed")
+        takeOver(gate, supersede: supersede)
+        held.open()
+        #expect(await submission.value.result.failure == .cancelled)
+        #expect(!held.expired)
+        #expect(transport.requests.isEmpty, "the request left after the takeover")
+        #expect(await coordinator.state.inFlightRequestID == nil)
+
+        // Without a takeover the same path sends.
+        let nextGeneration = gate.state.generation + 1
+        gate.arm(generation: nextGeneration, phase: .acting)
+        let next = try await coordinator.prepare(ProposalFixtures.draft(), targetToken: target)
+        #expect(await coordinator.submit(next, admission: admission(gate, nextGeneration)).result.failure == nil)
+        #expect(transport.requests.count == 1)
+    }
+
+    @Test("Every adapter is admitted before it gets the body, also one that never asks the observer")
+    func raceAdmitsEveryAdapter() async {
+        let provider = ScriptedProvider(steps: [.respond(ProposalFixtures.focusSearch)])
+        let clock = ManualProviderClock()
+        let gate = actingGate(1)
+        takeOver(gate, supersede: false)
+        let observer = ProviderTransferObserver(clock: clock)
+        let deadline = clock.deadline(after: .seconds(30))
+        observer.limitSend(approvalExpires: deadline, deadline: deadline, admission: admission(gate, 1))
+        let result = await ProviderCoordinator.race(adapter: provider, body: Data("{}".utf8), observer: observer,
+                                                    clock: clock, deadline: deadline)
+        #expect(result.failure == .cancelled)
+        #expect(await provider.receivedBodies.isEmpty)
+    }
+
+    @Test("URLSession is not handed a request the observer's admission refuses at the transport itself")
+    func transportAdmitsBeforeURLSession() async throws {
+        let transport = URLSessionProviderTransport(timeout: 5, limits: .init(), protocolClasses: [AdmissionCountingProtocol.self])
+        var request = URLRequest(url: URL(string: "https://api.openai.com/v1/responses")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data("{}".utf8)
+        let before = AdmissionCountingProtocol.requests
+
+        // Allowed when the adapter asked, refused by the time the transport runs.
+        let gate = actingGate(1)
+        let refused = ProviderTransferObserver(clock: ManualProviderClock())
+        refused.limitSend(approvalExpires: .max, deadline: .max, admission: admission(gate, 1))
+        try refused.admitSend()
+        takeOver(gate, supersede: false)
+        await #expect(throws: ProviderFailure.cancelled) { try await transport.send(request, observer: refused) }
+        #expect(refused.marks.requestStarted == nil)
+        #expect(AdmissionCountingProtocol.requests == before, "URLSession started the refused request")
+
+        // An allowed request does reach the (in-process) protocol.
+        let allowed = ProviderTransferObserver(clock: ManualProviderClock())
+        allowed.limitSend(approvalExpires: .max, deadline: .max, admission: admission(actingGate(1), 1))
+        let response = try await transport.send(request, observer: allowed)
+        #expect(response.status == 200)
+        #expect(allowed.marks.requestStarted != nil)
+        #expect(AdmissionCountingProtocol.requests == before + 1)
     }
 }

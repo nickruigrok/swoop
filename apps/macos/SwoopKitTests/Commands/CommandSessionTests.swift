@@ -259,6 +259,236 @@ struct CommandSessionTests {
         #expect(h.mutations == [.setFocused])
     }
 
+    // The takeover signals are read on the main actor after the test's own
+    // synchronous turn, so everything below up to `settle` happens before the
+    // session hears of the input from the stream: the order a loaded main
+    // actor gives `takeoverWhileResolving`.
+
+    @Test("A takeover already reported from the gate is not replayed into the resumed task")
+    func lateTakeoverSignalAfterResume() async throws {
+        let h = try CommandHarness()
+        await h.startActing()
+        let latch = Latch()
+        h.accessibility.beforeSnapshot = { await latch.wait() }
+        h.session.submit("focus search")
+        #expect(await eventually { latch.reached })
+
+        h.physicalInput()
+        h.session.escape()
+        #expect(h.session.status.state == .interrupted)
+        #expect(h.session.status.canResume)
+        h.accessibility.beforeSnapshot = nil
+        h.session.resume()
+        latch.release()
+        await h.session.settle()
+        #expect(h.session.status.reason == .verified)
+        #expect(h.mutations == [.setFocused])
+    }
+
+    @Test("A takeover already reported at Send is not replayed into the next request")
+    func lateTakeoverSignalAfterRefusedSend() async throws {
+        let h = try CommandHarness()
+        await h.startActing()
+        h.scene.backend.focus(h.scene.search, application: h.scene.app)
+        await h.submit("type hello")
+        let approval = try #require(h.session.approval)
+
+        h.physicalInput()
+        h.session.approve(approval)
+        #expect(h.session.approval == nil)
+        #expect(!h.session.status.state.isActing)
+        h.session.submit("type hello")
+        await h.session.settle()
+        let next = try #require(h.session.approval)
+        #expect(next.id != approval.id)
+        h.session.approve(next)
+        await h.session.settle()
+        #expect(h.session.status.reason == .verified)
+        #expect(h.mutations == [.replaceSelectedText("hello")])
+    }
+
+    @Test("Takeover of the resumed task still interrupts it")
+    func takeoverAfterLateSignal() async throws {
+        let h = try CommandHarness()
+        await h.startActing()
+        let latch = Latch()
+        h.accessibility.beforeSnapshot = { await latch.wait() }
+        h.session.submit("focus search")
+        #expect(await eventually { latch.reached })
+
+        h.physicalInput()
+        h.session.escape()
+        h.session.resume()
+        h.physicalInput()
+        h.accessibility.beforeSnapshot = nil
+        latch.release()
+        await h.session.settle()
+        #expect(await eventually { h.session.status.state == .interrupted })
+        #expect(h.mutations.isEmpty)
+    }
+
+    @Test("Every late takeover signal reported from the gate is ignored by the resumed task, not only the one after the cancellation")
+    func lateTakeoverSignalsAfterResume() async throws {
+        let h = try CommandHarness()
+        await h.startActing()
+        let latch = Latch()
+        h.accessibility.beforeSnapshot = { await latch.wait() }
+        h.session.submit("focus search")
+        #expect(await eventually { latch.reached })
+
+        h.physicalInput()
+        h.physicalInput(.key)
+        h.session.escape()
+        #expect(h.session.status.canResume)
+        h.accessibility.beforeSnapshot = nil
+        h.session.resume()
+        latch.release()
+        await h.session.settle()
+        #expect(h.session.status.reason == .verified)
+        #expect(h.mutations == [.setFocused])
+    }
+
+    @Test("Pointer travel and a click that cancels approval do not interrupt the next request")
+    func lateApprovalInputsAfterRefusedSend() async throws {
+        let h = try CommandHarness()
+        await h.startActing()
+        h.scene.backend.focus(h.scene.search, application: h.scene.app)
+        await h.submit("type hello")
+        let approval = try #require(h.session.approval)
+
+        // The gate permits pointer travel and cancels on the click.
+        // The session has not yet read the cancellation signal.
+        h.physicalInput(.pointerMove)
+        h.physicalInput()
+        h.session.approve(approval)
+        #expect(!h.session.status.state.isActing)
+        let latch = Latch()
+        h.accessibility.beforeSnapshot = { await latch.wait() }
+        h.session.submit("focus search")
+        #expect(await eventually { latch.reached })
+        #expect(h.session.status.state.isActing)
+        h.accessibility.beforeSnapshot = nil
+        latch.release()
+        await h.session.settle()
+        #expect(h.session.status.reason == .verified)
+        #expect(h.mutations == [.setFocused])
+    }
+
+    @Test("Pointer travel allowed during an approval does not interrupt the approved work when its signal is read late")
+    func lateApprovalPointerTravelAfterApprove() async throws {
+        let h = try CommandHarness()
+        await h.startActing()
+        h.scene.backend.focus(h.scene.search, application: h.scene.app)
+        await h.submit("type hello")
+        let approval = try #require(h.session.approval)
+        #expect(h.scene.gate.state.phase == .awaitingApproval)
+
+        // Travel to the panel's Approve button: allowed, and the approval
+        // keeps the same generation, so only the signal's timing differs.
+        h.physicalInput(.pointerMove)
+        #expect(h.scene.gate.state.cancellation == nil)
+        h.session.approve(approval)
+        await h.session.settle()
+        #expect(h.session.status.reason == .verified)
+        #expect(h.mutations == [.replaceSelectedText("hello")])
+    }
+
+    @Test("Pointer travel into the target after Approve still interrupts at once")
+    func pointerTravelAfterApproveInterrupts() async throws {
+        let h = try CommandHarness()
+        await h.startActing()
+        h.scene.backend.focus(h.scene.search, application: h.scene.app)
+        await h.submit("type hello")
+        let approval = try #require(h.session.approval)
+
+        h.physicalInput(.pointerMove)
+        let input = h.input, gate = h.scene.gate
+        h.accessibility.beforePerform = {
+            input.send(RawInputEvent(kind: .pointerMove, targetProcessID: AXFixtureScene.pid, sourceProcessID: 0,
+                                     isFromHIDSystem: true, uptimeNanoseconds: 2))
+            #expect(gate.state.cancellation == .userInput, "the native gate cancels on the observer's thread")
+        }
+        h.session.approve(approval)
+        await h.session.settle()
+        #expect(h.accessibility.performs == 1)
+        #expect(h.mutations.isEmpty)
+        #expect(await eventually { h.session.status.state == .interrupted })
+        #expect(!h.session.status.effectUncertain)
+    }
+
+    // The monitor's stream keeps only the newest 64 signals; the first yield
+    // goes straight to the waiting reader, the rest are buffered. A panel
+    // click (never an interruption) takes that first slot, so the takeover's
+    // `.cancelled` and input are buffered. A burst of panel clicks after
+    // Resume then pushes them out: with 63 the `.cancelled` is dropped but
+    // its input survives, with more both are (68: 70 inputs in all).
+    @Test("A late takeover signal is ignored whatever an overflow dropped around it", arguments: [62, 63, 64, 68])
+    func lateTakeoverSignalAfterOverflow(burst: Int) async throws {
+        let h = try CommandHarness()
+        await h.startActing()
+        let latch = Latch()
+        h.accessibility.beforeSnapshot = { await latch.wait() }
+        h.session.submit("focus search")
+        #expect(await eventually { latch.reached })
+
+        h.physicalInput(process: AXFixtureScene.ownPID)
+        h.physicalInput()
+        h.session.escape()
+        h.session.resume()
+        #expect(h.scene.gate.state.phase == .acting)
+        for _ in 0..<burst { h.physicalInput(process: AXFixtureScene.ownPID) }
+        #expect(h.scene.gate.state.cancellation == nil, "panel input never cancels")
+        h.accessibility.beforeSnapshot = nil
+        latch.release()
+        await h.session.settle()
+        #expect(h.session.status.reason == .verified)
+        #expect(h.mutations == [.setFocused])
+    }
+
+    @Test("Takeover of the resumed task after an overflow still interrupts it")
+    func takeoverAfterOverflow() async throws {
+        let h = try CommandHarness()
+        await h.startActing()
+        let latch = Latch()
+        h.accessibility.beforeSnapshot = { await latch.wait() }
+        h.session.submit("focus search")
+        #expect(await eventually { latch.reached })
+
+        h.physicalInput()
+        h.session.escape()
+        h.session.resume()
+        for _ in 0..<69 { h.physicalInput(process: AXFixtureScene.ownPID) }
+        h.physicalInput()
+        h.accessibility.beforeSnapshot = nil
+        latch.release()
+        await h.session.settle()
+        #expect(await eventually { h.session.status.state == .interrupted })
+        #expect(h.mutations.isEmpty)
+    }
+
+    @Test("Takeover of the resumed task interrupts it even when typing overflows all of its signals")
+    func takeoverWithDroppedSignals() async throws {
+        let h = try CommandHarness()
+        await h.startActing()
+        let latch = Latch()
+        h.accessibility.beforeSnapshot = { await latch.wait() }
+        h.session.submit("focus search")
+        #expect(await eventually { latch.reached })
+
+        h.physicalInput()
+        h.session.escape()
+        h.session.resume()
+        h.physicalInput()
+        // Each key while the cancelled gate is idle yields a typing notice:
+        // 70 of them leave none of either takeover's signals in the stream.
+        for _ in 0..<70 { h.physicalInput(.key) }
+        h.accessibility.beforeSnapshot = nil
+        latch.release()
+        await h.session.settle()
+        #expect(await eventually { h.session.status.state == .interrupted })
+        #expect(h.mutations.isEmpty)
+    }
+
     @Test("Takeover at the dispatch boundary: the native call is refused and reported")
     func takeoverAtDispatch() async throws {
         let h = try CommandHarness()

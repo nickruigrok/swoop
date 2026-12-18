@@ -541,8 +541,9 @@ final class GatedAssistant: CommandRemoteAssistant, @unchecked Sendable {
         try await base.prepare(draft, targetToken: targetToken)
     }
     func discardPrepared(_ prepared: PreparedProviderRequest) async { await base.discardPrepared(prepared) }
-    func submit(_ prepared: PreparedProviderRequest, approval: PreviewApproval?) async -> ProviderSubmissionResult {
-        await base.submit(prepared, approval: approval)
+    func submit(_ prepared: PreparedProviderRequest, approval: PreviewApproval?,
+                admission: ProviderSendAdmission?) async -> ProviderSubmissionResult {
+        await base.submit(prepared, approval: approval, admission: admission)
     }
 }
 

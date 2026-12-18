@@ -212,14 +212,15 @@ final class SessionPrivacyAssistant: CommandRemoteAssistant {
         await base.discardPrepared(prepared)
     }
 
-    func submit(_ prepared: PreparedProviderRequest, approval: PreviewApproval?) async -> ProviderSubmissionResult {
+    func submit(_ prepared: PreparedProviderRequest, approval: PreviewApproval?,
+                admission: ProviderSendAdmission?) async -> ProviderSubmissionResult {
         if let refusal = privacy.remoteRefusal {
             privacy.report(refusal)
             await discardPrepared(prepared)
             return ProviderSubmissionResult(requestID: prepared.request.id, generation: prepared.request.generation,
                                             result: .failure(.blockedForPrivacy), timing: ProviderTiming())
         }
-        return await base.submit(prepared, approval: approval)
+        return await base.submit(prepared, approval: approval, admission: admission)
     }
 }
 

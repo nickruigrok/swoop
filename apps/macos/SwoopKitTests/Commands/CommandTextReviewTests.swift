@@ -252,6 +252,82 @@ struct CommandTextReviewTests {
         await expectNotSent(h, assistant, provider)
     }
 
+    // The takeover signals are read on the main actor after the test's own
+    // synchronous turn: Send below runs before the session hears of the move.
+
+    @Test("Pointer travel to Send during a review does not interrupt the sent request when its signal is read late")
+    func lateReviewPointerTravelAfterSend() async throws {
+        let (h, assistant, provider) = try await harness()
+        try await grantDefault(h)
+        let approval = try await reviewFor(h)
+
+        h.physicalInput(.pointerMove)
+        #expect(h.scene.gate.state.cancellation == nil)
+        h.session.approve(approval)
+        #expect(await eventually { h.session.status.state == .ready && h.session.highlight != nil })
+        await h.session.settle()
+        #expect(!h.decisions.contains { $0.reason == .interrupted })
+        #expect(await provider.receivedBodies.count == 1)
+        #expect(assistant.calls("submit") == ["submit:\(Self.request)"])
+    }
+
+    @Test("Pointer travel to Approve on an image payload does not interrupt the sent request when its signal is read late")
+    func lateImagePointerTravelAfterApprove() async throws {
+        let (h, _, provider) = try await harness(images: true, imageSource: SolidImageSource())
+        let offer = try #require(h.session.remote.consentOffer)
+        try await h.session.grantConsent(offer, allowingImages: true, reviewingText: false)
+        await h.submit("find the settings icon")
+        let approval = try #require(h.session.approval)
+        #expect(approval.image != nil)
+        #expect(h.scene.gate.state.phase == .awaitingApproval)
+
+        h.physicalInput(.pointerMove)
+        #expect(h.scene.gate.state.cancellation == nil)
+        h.session.approve(approval)
+        #expect(await eventually { h.session.status.state == .ready && h.session.highlight != nil })
+        await h.session.settle()
+        #expect(!h.decisions.contains { $0.reason == .interrupted })
+        #expect(await provider.receivedBodies.count == 1)
+    }
+
+    @Test("A takeover before an approved image payload's queued send discards it, even when typing overflows its signals")
+    func takeoverBeforeQueuedImageSend() async throws {
+        let (h, assistant, provider) = try await harness(images: true, imageSource: SolidImageSource())
+        let offer = try #require(h.session.remote.consentOffer)
+        try await h.session.grantConsent(offer, allowingImages: true, reviewingText: false)
+        await h.submit("find the settings icon")
+        let approval = try #require(h.session.approval)
+        #expect(approval.image != nil)
+        #expect(await assistant.coordinator.state.pendingRequestID != nil)
+        // Stay on the main actor until takeover so the queued send cannot run first.
+        h.session.approve(approval)
+        #expect(h.scene.gate.state.phase == .acting)
+        // A panel click takes the stream's first slot; the key's `.cancelled`
+        // and input are pushed out by 70 typing notices. Only the gate knows.
+        h.physicalInput(process: AXFixtureScene.ownPID)
+        h.physicalInput(.key)
+        #expect(h.scene.gate.state.cancellation == .userInput)
+        for _ in 0..<70 { h.physicalInput(.key) }
+        await h.session.settle()
+        #expect(await eventually { h.session.status.state == .interrupted })
+        await expectNotSent(h, assistant, provider)
+        #expect(await assistant.coordinator.state.inFlightRequestID == nil)
+        #expect(h.session.approval == nil)
+        #expect(h.session.highlight == nil)
+        #expect(await eventually { !h.session.remote.isBusy })
+        #expect(h.session.remote.consentsToImages, "a takeover never withdraws consent")
+
+        // The next image request is approved and sent once, as usual.
+        await h.submit("find the settings icon")
+        let next = try #require(h.session.approval)
+        #expect(next.image != nil)
+        h.session.approve(next)
+        #expect(await eventually { h.session.status.state == .ready && h.session.highlight != nil })
+        await h.session.settle()
+        #expect(await provider.receivedBodies.count == 1)
+        #expect(assistant.calls("submit").count == 1)
+    }
+
     @Test("Image payloads always need approval, even with text review off")
     func imagesAlwaysApproved() async throws {
         let source = SolidImageSource()

@@ -254,6 +254,11 @@ public final class CommandSession: ObservableObject {
     private var timer: Task<Void, Never>?
     private var timerDeadline: UInt64?
     private var signalTask: Task<Void, Never>?
+    /// The newest generation whose work the engine has left: a decision at
+    /// that generation or later was neither acting nor awaiting an approval.
+    /// Input forwarded for it (or anything older) was observed before any
+    /// later work existed, however late its signal is read.
+    private var retiredGeneration: UInt64?
 
     /// - Parameters:
     ///   - accessibility: Scoped Accessibility (``AccessibilityService``).
@@ -998,6 +1003,11 @@ public final class CommandSession: ObservableObject {
             dropReview()
         }
         applyCleanup(d.cleanup)
+        // Only a decision that ends the work retires its generation; moving on
+        // to newer acting work does not (a takeover of it is still to be heard).
+        if !d.state.isActing, d.state != .awaitingApproval, d.generation >= retiredGeneration ?? 0 {
+            retiredGeneration = d.generation
+        }
         syncGate(state: d.state, generation: d.generation)
         schedule(d.deadline)
 
@@ -1210,7 +1220,14 @@ public final class CommandSession: ObservableObject {
     private func receive(_ signal: TakeoverSignal) {
         guard status.isActive else { return }
         switch signal {
-        case .input(let input):
+        case .input(let input, let generation):
+            // Signals arrive late: input observed for work the engine already
+            // left (reconciled from the gate, Send or Escape) can be read
+            // after a Resume or a new request. It was observed before that
+            // work existed and must not interrupt it. Each input carries its
+            // own gate generation, so this never depends on which other
+            // signals were read or dropped.
+            if let retiredGeneration, generation <= retiredGeneration { return }
             // The engine lets pointer travel through while it awaits an
             // approval; a text review is one, but the engine sees `resolving`.
             // Anything else (a click, key or scroll outside the panel) is
@@ -1555,6 +1572,8 @@ public final class CommandSession: ObservableObject {
             return
         }
         guard let request = (try? engine.text(for: d.requestID)).flatMap({ $0 }) else { return }
+        // Taken over before anything is captured or prepared.
+        guard !takenOver(d) else { return }
         // Anything still prepared or running belongs to an earlier request:
         // cancel it in the coordinator before this request's work is queued.
         if remoteWork || transmission != nil { cancelRemoteWork() }
@@ -1567,7 +1586,7 @@ public final class CommandSession: ObservableObject {
         let preparation = lastPreparation
         var image: CommandPayloadImage?
         if d.flags.contains(.includeImage), let imageSource, let geometry = await settledGeometry() {
-            guard isCurrent(d), targetToken == token else { return preparationEnded(preparation) }
+            guard isCurrent(d), targetToken == token, !takenOver(d) else { return preparationEnded(preparation) }
             // Its own task, so withdrawing consent (or images) cancels the
             // capture synchronously, even when the engine generation stays.
             cancelImageAcquisition()
@@ -1587,7 +1606,8 @@ public final class CommandSession: ObservableObject {
                 return
             }
         }
-        guard isCurrent(d), targetToken == token else { return preparationEnded(preparation) }
+        // A takeover during the capture: the image is never used.
+        guard isCurrent(d), targetToken == token, !takenOver(d) else { return preparationEnded(preparation) }
         if modelFirstTask, remote.consentsToImages, image == nil {
             preparationEnded(preparation)
             providerFailed(.cancelled, d)
@@ -1626,7 +1646,8 @@ public final class CommandSession: ObservableObject {
                 return .failure(error)
             }
         }.value
-        guard let result, isCurrent(d), targetToken == token else { return preparationEnded(preparation) }
+        // Nothing prepared for taken-over work is reviewed, approved or sent.
+        guard let result, isCurrent(d), targetToken == token, !takenOver(d) else { return preparationEnded(preparation) }
         preparationEnded(preparation)
         switch result {
         case .success(let prepared):
@@ -1758,7 +1779,22 @@ public final class CommandSession: ObservableObject {
     }
 
     private func stillPreparing(_ d: CommandDecision, token: String) -> Bool {
-        isCurrent(d) && targetToken == token
+        isCurrent(d) && targetToken == token && !takenOver(d)
+    }
+
+    /// Whether the gate already cancelled `d`'s generation (a takeover, lost
+    /// observation, Stop or Escape). The input observer cancels the gate on its
+    /// own thread, and ``TakeoverMonitor/signals`` is bounded and lossy: the
+    /// `.cancelled` and input that would tell the engine can be pushed out (by
+    /// typing notices, which the cancelled, idle gate yields for every key). So
+    /// each remote boundary asks the gate itself and, when it was cancelled,
+    /// interrupts the engine now (``reconcileGate()``), exactly as the dropped
+    /// signal would have. Consent, the review choice and any newer generation
+    /// are untouched; work the user already cancelled is not interrupted twice.
+    private func takenOver(_ d: CommandDecision) -> Bool {
+        guard gate.cancellation(forGeneration: d.generation) != nil else { return false }
+        reconcileGate()
+        return true
     }
 
     /// Preparation `preparation` is over; the transfer (if any) reports its
@@ -1771,6 +1807,11 @@ public final class CommandSession: ObservableObject {
     private func transmit(_ d: CommandDecision) {
         // Each request is sent at most once, whatever the engine repeats.
         if transmittedRequest == d.requestID, transmission != nil { return }
+        // Taken over since the payload was ready or approved: never sent.
+        if takenOver(d) {
+            if payload?.requestID == d.requestID { payload = nil }
+            return
+        }
         guard remote.isAvailable, remote.consentsToText, let assistant, transmission == nil,
               let pending = payload, pending.requestID == d.requestID else {
             apply { [engine, clock] () throws(CommandEngineError) in
@@ -1786,12 +1827,27 @@ public final class CommandSession: ObservableObject {
         let approval = prepared.containsImage ? prepared.approve() : nil
         remoteWork = true
         remote.isBusy = true
-        let sequencer = sequencer, me = sequencerID
+        let sequencer = sequencer, me = sequencerID, gate = gate, generation = d.generation
         let task = enqueueRemote { () async -> ProviderSubmissionResult? in
             if Task.isCancelled { return nil }
             // A replaced session sends nothing on its successor's coordinator.
             guard await sequencer.owns(me) else { return nil }
-            return await assistant.submit(prepared, approval: approval)
+            // Taken over (or superseded) while the send waited its turn:
+            // nothing goes out, and exactly these prepared bytes are dropped
+            // from the coordinator now. The takeover's signals may have been
+            // lost, and once this send is over nothing else would cancel
+            // them; dropping only this payload never touches newer work.
+            guard gate.permitsRemoteSend(forGeneration: generation) else {
+                await assistant.discardPrepared(prepared)
+                return nil
+            }
+            // The gate is asked again, synchronously, at every send boundary
+            // after this one (adapter resolution, credential lookup, the
+            // transport), so a takeover during any of them sends nothing even
+            // when none of its signals reach the session.
+            return await assistant.submit(prepared, approval: approval, admission: {
+                gate.permitsRemoteSend(forGeneration: generation) ? nil : .cancelled
+            })
         }
         transmission = task
         spawn { [weak self] in
@@ -1804,6 +1860,9 @@ public final class CommandSession: ObservableObject {
                 self.remoteWork = false
                 self.remote.isBusy = false
             }
+            // An answer (or failure) for work taken over meanwhile is never
+            // taken up: the task is interrupted instead, as the takeover was.
+            if self.takenOver(d) { return }
             guard let result else {
                 self.providerFailed(.cancelled, d)
                 return
