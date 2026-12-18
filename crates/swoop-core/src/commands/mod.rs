@@ -33,7 +33,7 @@ pub use session::CommandSession;
 pub use verify::{Facts, ScrollFacts, TextRange};
 
 /// Version of `include/swoop_commands.h`. Bump on any layout or semantic change.
-pub const COMMANDS_ABI_VERSION: u32 = 9;
+pub const COMMANDS_ABI_VERSION: u32 = 10;
 
 /// Session state. Values are ABI tags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

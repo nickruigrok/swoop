@@ -16,13 +16,35 @@ struct AccessibilityClassifierTests {
         #expect(AccessibilityClassifier.role(axRole: "AXGroup", subrole: "AXSecureTextField") == (.other, true))
         #expect(AccessibilityClassifier.role(axRole: "AXTextArea", subrole: nil) == (.textArea, false))
         #expect(AccessibilityClassifier.role(axRole: "AXScrollArea", subrole: nil) == (.scrollArea, false))
-        #expect(AccessibilityClassifier.role(axRole: "AXLink", subrole: nil) == (.other, false))
+        #expect(AccessibilityClassifier.role(axRole: "AXStaticText", subrole: nil) == (.other, false))
         #expect(AccessibilityClassifier.role(axRole: nil, subrole: nil) == (.other, false))
+    }
+
+    @Test("Check boxes, radio buttons, links, tabs and switches get their own highlight-only roles")
+    func highlightOnlyRoles() {
+        #expect(AccessibilityClassifier.role(axRole: "AXCheckBox", subrole: nil) == (.checkBox, false))
+        #expect(AccessibilityClassifier.role(axRole: "AXCheckBox", subrole: "AXSwitch") == (.toggleSwitch, false))
+        #expect(AccessibilityClassifier.role(axRole: "AXCheckBox", subrole: "AXToggle") == (.checkBox, false))
+        #expect(AccessibilityClassifier.role(axRole: "AXSwitch", subrole: nil) == (.toggleSwitch, false))
+        #expect(AccessibilityClassifier.role(axRole: "AXRadioButton", subrole: nil) == (.radioButton, false))
+        #expect(AccessibilityClassifier.role(axRole: "AXRadioButton", subrole: "AXTabButton") == (.tab, false))
+        #expect(AccessibilityClassifier.role(axRole: "AXTab", subrole: nil) == (.tab, false))
+        #expect(AccessibilityClassifier.role(axRole: "AXLink", subrole: nil) == (.link, false))
+        #expect(AccessibilityClassifier.role(axRole: "AXTabGroup", subrole: nil) == (.other, false), "the group is not a tab")
+        // A secure subrole is still flagged, whatever the role.
+        #expect(AccessibilityClassifier.role(axRole: "AXCheckBox", subrole: "AXSecureTextField") == (.checkBox, true))
+        #expect(AccessibilityClassifier.role(axRole: "AXLink", subrole: "AXSecureTextField") == (.link, true))
+
+        let highlightOnly = AccessibilityRole.allCases.filter(\.isHighlightOnly)
+        #expect(highlightOnly == [.checkBox, .radioButton, .link, .tab, .toggleSwitch])
+        for role in highlightOnly {
+            #expect(!role.isEditable && !role.isSingleLineField)
+        }
     }
 
     @Test("Raw values match the core's ABI tags")
     func tags() {
-        #expect(AccessibilityRole.allCases.map(\.rawValue) == [1, 2, 3, 4, 5, 6, 7])
+        #expect(AccessibilityRole.allCases.map(\.rawValue) == Array(1...12))
         #expect(AccessibilityActions.focus.rawValue == 1 && AccessibilityActions.scroll.rawValue == 2)
         #expect(AccessibilityActions.openMenu.rawValue == 4 && AccessibilityActions.insertText.rawValue == 8)
         #expect(AccessibilityScrollDirection.up.rawValue == 1 && AccessibilityScrollDirection.down.rawValue == 2)

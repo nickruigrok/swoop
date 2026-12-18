@@ -5170,6 +5170,118 @@ fn crowded_windows_keep_relevant_controls_and_exclude_secure_fields() {
     assert!(!ids.contains(&PASSWORD));
 }
 
+/// Element ID of the check box [`crowded_supply`] adds after the crowd.
+const CROWDED_TARGET: u64 = 300;
+
+/// The elements supplied for `goal` from a window of 64 actionable buttons
+/// labeled `crowd` (more than fit beside the focus) followed by a check box
+/// labeled `target`, with the focus on [`SEARCH`] at the very end.
+fn crowded_supply(goal: &str, crowd: &str, target: &str) -> Vec<u64> {
+    let mut h = remote_harness(false, false);
+    let query = h.goal(goal);
+    let mut snapshot = snapshot_for(&query, Some(SEARCH));
+    let actions = Actions::FOCUS.union(Actions::PRESS);
+    snapshot.elements = (100..164)
+        .map(|id| element(id, Role::Button, actions, crowd))
+        .collect();
+    snapshot.elements.push(element(
+        CROWDED_TARGET,
+        Role::CheckBox,
+        Actions::NONE,
+        target,
+    ));
+    snapshot.elements.push(find(SEARCH));
+    let d = h.s.submit_elements(snapshot, h.tick(MS)).unwrap();
+    assert_eq!(d.effect, Effect::PreparePayload);
+    assert_ne!(d.flags & flags::PARTIAL_ELEMENTS, 0);
+    let ids = h.s.candidates().to_vec();
+    assert_eq!(ids.len(), 64);
+    assert_eq!(ids[0], SEARCH, "the focus always comes first: {goal}");
+    ids
+}
+
+#[test]
+fn crowded_windows_prefer_whole_named_labels_over_partial_matches() {
+    let crowd_after_target: Vec<u64> = (100..162).collect();
+    // "edit" is only a substring of "credit": it must not crowd out the
+    // control the goal names, whatever the case or punctuation.
+    for (goal, target) in [
+        ("show me credit alerts", "Credit alerts"),
+        ("Show me CREDIT ALERTS!", "Credit alerts"),
+        ("where are the credit-alerts?", "Credit alerts"),
+        ("show me credit alerts", "CREDIT ALERTS…"),
+        ("zeige die Überweisungs-Hinweise", "überweisungs hinweise"),
+    ] {
+        let ids = crowded_supply(goal, "Edit", target);
+        assert_eq!(ids[1], CROWDED_TARGET, "{goal} / {target}");
+        assert_eq!(ids[2..], crowd_after_target[..], "{goal} / {target}");
+    }
+    // A shorter whole-word match ranks below the full label it is part of.
+    let ids = crowded_supply("show me credit alerts", "Credit", "Credit alerts");
+    assert_eq!(ids[1], CROWDED_TARGET);
+    assert_eq!(ids[2..], crowd_after_target[..]);
+    // Without word separators every match is partial: the longer label still
+    // ranks first, and equal matches keep traversal order.
+    let ids = crowded_supply("打开信用卡提醒", "提醒", "信用卡提醒");
+    assert_eq!(ids[1], CROWDED_TARGET);
+    assert_eq!(ids[2..], crowd_after_target[..]);
+    // A label the goal does not name stays behind actionable named controls.
+    let ids = crowded_supply("press edit", "Edit", "Credit alerts");
+    assert!(!ids.contains(&CROWDED_TARGET));
+    assert_eq!(ids[1..], (100..163).collect::<Vec<_>>()[..]);
+}
+
+#[test]
+fn crowded_windows_prefer_labels_the_goal_spells_out_over_word_equivalents() {
+    let crowd_after_target: Vec<u64> = (100..162).collect();
+    // "C" and "C++" name the same words; the goal spells out only one of them
+    // in full, whatever the case or spacing around it.
+    for (goal, crowd, target) in [
+        ("show me C++", "C", "C++"),
+        ("Show me  c++?", "C", "C++"),
+        ("show me C++ settings", "C settings", "c++  Settings"),
+        ("show me C#", "C++", "C#"),
+        ("show me C", "C++", "C"),
+        ("öffne ÄNDERN+", "Ändern", "ändern+"),
+        ("打开 设置+", "设置", "设置+"),
+        ("zoom +", "-", "+"),
+        ("zoom +", "Zoo", "+"),
+        ("打开信用卡提醒?", "?", "信用卡提醒"),
+        ("打开信用卡提醒？", "？", "信用卡提醒"),
+        ("打开信用卡提醒...", ".", "信用卡提醒"),
+        ("show me ?", "sho", "?"),
+        ("press …", "-", "…"),
+        // Only the second "ma-ma" stands alone; the first continues "mama".
+        ("play mama-ma-ma", "ma ma", "ma-ma"),
+    ] {
+        let ids = crowded_supply(goal, crowd, target);
+        assert_eq!(ids[1], CROWDED_TARGET, "{goal} / {crowd} / {target}");
+        assert_eq!(
+            ids[2..],
+            crowd_after_target[..],
+            "{goal} / {crowd} / {target}"
+        );
+    }
+    // A full spelling never outranks a label the goal names by more words.
+    let ids = crowded_supply("show me C++ settings", "C++", "C++ settings");
+    assert_eq!(ids[1], CROWDED_TARGET);
+    assert_eq!(ids[2..], crowd_after_target[..]);
+    let ids = crowded_supply("show me c++ settings", "C++", "C settings");
+    assert_eq!(ids[1], CROWDED_TARGET);
+    // Spelled inside a longer word is no full spelling: equal matches keep
+    // traversal order and the target is crowded out.
+    let ids = crowded_supply("show me abc++", "C", "C++");
+    assert!(!ids.contains(&CROWDED_TARGET));
+    assert_eq!(ids[1..], (100..163).collect::<Vec<_>>()[..]);
+    // Neither spelled out: traversal order, deterministically.
+    let ids = crowded_supply("show me c", "C#", "C++");
+    assert!(!ids.contains(&CROWDED_TARGET));
+    assert_eq!(ids[1..], (100..163).collect::<Vec<_>>()[..]);
+    // A punctuation-only label the goal does not spell stays unnamed.
+    let ids = crowded_supply("zoom in", "-", "+");
+    assert!(!ids.contains(&CROWDED_TARGET));
+}
+
 #[test]
 fn guide_goals_only_highlight_model_actions() {
     let mut h = remote_harness(false, false);

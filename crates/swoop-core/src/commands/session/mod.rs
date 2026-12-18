@@ -1,5 +1,6 @@
 //! The serialized owner of command decisions for one selected window.
 
+use std::cmp::Reverse;
 use std::fmt;
 
 use crate::capabilities::{Capabilities, Capability};
@@ -33,7 +34,12 @@ const MAX_IMAGE_DIMENSION: u32 = 1 << 16;
 
 /// Keep traversal order for ordinary windows. Under the payload cap, prefer
 /// current focus, controls named in the goal and actionable elements over
-/// static decoration. Ranking never authorizes or selects an action.
+/// static decoration. A label the goal names as whole words outranks one
+/// found only inside a word, and a longer named label a shorter one. Among
+/// labels the goal names equally well by their words, one the goal spells
+/// out in full, punctuation included, outranks one it does not, and a longer
+/// such spelling a shorter one: "C++" before "C" for "show me C++". Ties keep
+/// traversal order. Ranking never authorizes or selects an action.
 fn supplied_elements(snapshot: &Snapshot, request: &str) -> (Vec<u64>, bool) {
     let mut eligible: Vec<_> = snapshot
         .elements
@@ -42,15 +48,21 @@ fn supplied_elements(snapshot: &Snapshot, request: &str) -> (Vec<u64>, bool) {
         .collect();
     let truncated = eligible.len() > MAX_SUPPLIED_ELEMENTS;
     if truncated {
-        let goal = super::grammar::normalize_label(request);
+        let goal = words(request);
+        let goal_text = goal.join(" ");
+        let spelled_goal = spelling(request);
         eligible.sort_by_cached_key(|e| {
-            let named = e.label.as_deref().is_some_and(|label| {
-                let name = super::grammar::normalize_label(label);
-                !name.is_empty() && goal.contains(&name)
+            let named = e.label.as_deref().map_or((None, None), |label| {
+                (
+                    name_match(&goal, &goal_text, label),
+                    spelled_match(&spelled_goal, label),
+                )
             });
             (
                 Some(e.id) != snapshot.focused_element_id,
-                !named,
+                // A standalone symbol beats a substring of an unrelated word.
+                !(named.0.is_some_and(|(whole, _)| whole) || named.1.is_some()),
+                Reverse(named),
                 e.actions == elements::Actions::NONE,
                 e.label.is_none(),
             )
@@ -58,6 +70,69 @@ fn supplied_elements(snapshot: &Snapshot, request: &str) -> (Vec<u64>, bool) {
     }
     eligible.truncate(MAX_SUPPLIED_ELEMENTS);
     (eligible.into_iter().map(|e| e.id).collect(), truncated)
+}
+
+/// The lowercased runs of letters and digits in `text`, so case,
+/// punctuation and spacing never decide whether a label is named.
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(|word| word.chars().flat_map(char::to_lowercase).collect())
+        .collect()
+}
+
+/// `text` lowercased with each run of whitespace made one space and none at
+/// either end. Punctuation and symbols are kept as they are.
+fn spelling(text: &str) -> String {
+    text.split_whitespace()
+        .map(|run| run.chars().flat_map(char::to_lowercase).collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How the goal (as [`words`] and those words joined by spaces) names
+/// `label`: whether as a whole run of its words rather than only inside a
+/// word, then the label's length in characters. None when it is not named.
+fn name_match(goal: &[String], goal_text: &str, label: &str) -> Option<(bool, usize)> {
+    let name = words(label);
+    if name.is_empty() {
+        return None;
+    }
+    let whole = goal.windows(name.len()).any(|run| run == name.as_slice());
+    let name = name.join(" ");
+    (whole || goal_text.contains(&name)).then(|| (whole, name.chars().count()))
+}
+
+/// The length in characters of `label`'s [`spelling`] when the goal's
+/// spelling contains all of it, never only part of a word: a label that
+/// starts or ends with a letter or digit must not continue one in the goal.
+/// None when the goal does not spell the label out.
+fn spelled_match(spelled_goal: &str, label: &str) -> Option<usize> {
+    let name = spelling(label);
+    let (first, last) = (name.chars().next()?, name.chars().next_back()?);
+    // A symbol-only label must stand alone. Sentence punctuation attached
+    // to a word is not a request for a control bearing that punctuation.
+    if !name.chars().any(char::is_alphanumeric) {
+        return spelled_goal
+            .split_whitespace()
+            .any(|token| token == name)
+            .then(|| name.chars().count());
+    }
+    // Every occurrence, overlapping ones included: an earlier one that
+    // continues a word must not hide a later one that does not.
+    spelled_goal
+        .char_indices()
+        .filter(|&(start, _)| spelled_goal[start..].starts_with(&name))
+        .any(|(start, _)| {
+            let before = spelled_goal[..start].chars().next_back();
+            let after = spelled_goal[start + name.len()..].chars().next();
+            let continues_before =
+                first.is_alphanumeric() && before.is_some_and(char::is_alphanumeric);
+            let continues_after =
+                last.is_alphanumeric() && after.is_some_and(char::is_alphanumeric);
+            !(continues_before || continues_after)
+        })
+        .then(|| name.chars().count())
 }
 
 /// Command decisions for one session owner. Not thread-safe: exactly one

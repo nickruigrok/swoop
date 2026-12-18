@@ -246,6 +246,11 @@ struct CommandStatusView: View {
         case .searchField?: "search field"
         case .textArea?: "text area"
         case .scrollArea?: "scroll area"
+        case .checkBox?: "checkbox"
+        case .radioButton?: "radio button"
+        case .link?: "link"
+        case .tab?: "tab"
+        case .toggleSwitch?: "switch"
         case .other?, nil: "control"
         }
         guard let label, !label.isEmpty else { return "Unlabeled \(roleName)" }

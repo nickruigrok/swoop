@@ -26,6 +26,11 @@ pub const MAX_ELEMENT_LABEL_BYTES: usize = 512;
 /// Adapters report `MenuButton` only for a control whose exposed operation
 /// opens a menu without side effects (a pop-up or menu button). Anything the
 /// policy does not need is `Other`.
+///
+/// `CheckBox`, `RadioButton`, `Link`, `Tab` and `Switch` (since ABI 10) name
+/// what a control is so Guide can point at it. They are highlight only: an
+/// adapter reports them with no operations, no primitive is ever supported on
+/// them and a snapshot that claims otherwise is rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum Role {
@@ -36,6 +41,13 @@ pub enum Role {
     SearchField = 5,
     TextArea = 6,
     ScrollArea = 7,
+    CheckBox = 8,
+    RadioButton = 9,
+    Link = 10,
+    /// One tab of a tab group (on macOS a radio button with the tab button subrole).
+    Tab = 11,
+    /// An on/off switch (on macOS a check box with the switch subrole).
+    Switch = 12,
 }
 
 impl Role {
@@ -49,6 +61,11 @@ impl Role {
             5 => Self::SearchField,
             6 => Self::TextArea,
             7 => Self::ScrollArea,
+            8 => Self::CheckBox,
+            9 => Self::RadioButton,
+            10 => Self::Link,
+            11 => Self::Tab,
+            12 => Self::Switch,
             _ => return None,
         })
     }
@@ -64,6 +81,16 @@ impl Role {
     #[must_use]
     pub fn is_single_line_field(self) -> bool {
         matches!(self, Self::TextField | Self::SearchField)
+    }
+
+    /// A control Guide may only point at: never focused, pressed, toggled,
+    /// followed or selected, whoever proposes it.
+    #[must_use]
+    pub fn is_highlight_only(self) -> bool {
+        matches!(
+            self,
+            Self::CheckBox | Self::RadioButton | Self::Link | Self::Tab | Self::Switch
+        )
     }
 
     /// A labeled control a user can name in "click {label}".
@@ -214,6 +241,8 @@ pub enum SnapshotError {
     SelfParent,
     InvalidBounds,
     InvalidLabel,
+    /// A highlight-only role reported with an operation.
+    UnsupportedActions,
 }
 
 impl Snapshot {
@@ -222,7 +251,8 @@ impl Snapshot {
     /// # Errors
     ///
     /// The first [`SnapshotError`] found: too many elements, a zero, duplicate
-    /// or self-parented ID, invalid bounds or an invalid label.
+    /// or self-parented ID, invalid bounds, an invalid label or an operation
+    /// on a highlight-only role.
     pub fn validate(&self) -> Result<(), SnapshotError> {
         if self.elements.len() > MAX_ELEMENTS {
             return Err(SnapshotError::TooManyElements);
@@ -243,6 +273,9 @@ impl Snapshot {
             }
             if !element.bounds.is_valid() {
                 return Err(SnapshotError::InvalidBounds);
+            }
+            if element.role.is_highlight_only() && element.actions != Actions::NONE {
+                return Err(SnapshotError::UnsupportedActions);
             }
             if let Some(label) = &element.label
                 && (label.len() > MAX_ELEMENT_LABEL_BYTES

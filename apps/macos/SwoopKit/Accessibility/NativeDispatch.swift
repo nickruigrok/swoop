@@ -109,6 +109,8 @@ enum DispatchPreconditions {
               fresh.geometryRevision == authorized.geometryRevision else { return .targetChanged }
         guard fresh.observationSequence > authorized.observationSequence else { return .staleAuthorization }
         if authorized.isSecure || fresh.isSecure { return .secureField }
+        // Defense in depth: these roles are never given an operation.
+        if authorized.role.isHighlightOnly || fresh.role.isHighlightOnly { return .unsupportedAction }
         guard fresh.role == authorized.role, fresh.isEnabled, fresh.isVisible,
               fresh.actions.contains(primitive.requiredAction), authorized.actions.contains(primitive.requiredAction),
               AccessibilityClassifier.framesMatch(fresh.bounds, authorized.bounds, tolerance: boundsTolerance) else { return .targetChanged }

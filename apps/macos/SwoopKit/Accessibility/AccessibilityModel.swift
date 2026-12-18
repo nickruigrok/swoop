@@ -18,6 +18,23 @@ public enum AccessibilityRole: UInt32, Sendable, Hashable, CaseIterable {
     case searchField = 5
     case textArea = 6
     case scrollArea = 7
+    // Highlight only (core ABI 10): reported with no operations, so they can
+    // be pointed at but never focused, pressed, toggled, followed or selected.
+    case checkBox = 8
+    case radioButton = 9
+    case link = 10
+    /// One tab of a tab group.
+    case tab = 11
+    /// An on/off switch (`switch` is a Swift keyword).
+    case toggleSwitch = 12
+
+    /// A control Guide may only point at. Never offered or given any operation.
+    public var isHighlightOnly: Bool {
+        switch self {
+        case .checkBox, .radioButton, .link, .tab, .toggleSwitch: true
+        case .other, .button, .menuButton, .textField, .searchField, .textArea, .scrollArea: false
+        }
+    }
 
     /// Accepts typed text.
     public var isEditable: Bool {

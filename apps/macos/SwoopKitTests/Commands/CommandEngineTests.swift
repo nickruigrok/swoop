@@ -9,7 +9,7 @@ struct CommandEngineTests {
     @Test("The linked core speaks the command ABI this app was built for")
     func abiVersion() throws {
         #expect(CommandEngine.linkedABIVersion == CommandEngine.expectedABIVersion)
-        #expect(CommandEngine.expectedABIVersion == 9)
+        #expect(CommandEngine.expectedABIVersion == 10)
         _ = try CommandEngine()
     }
 
@@ -25,6 +25,11 @@ struct CommandEngineTests {
         #expect(CommandDecisionFlags.uncertainEffect.rawValue == UInt32(SWOOP_CMD_FLAG_UNCERTAIN_EFFECT))
         #expect(CommandProviderFailure.missingCredentials.rawValue == UInt32(SWOOP_CMD_PROVIDER_MISSING_CREDENTIALS))
         #expect(AccessibilityRole.scrollArea.rawValue == UInt32(SWOOP_CMD_ROLE_SCROLL_AREA))
+        #expect(AccessibilityRole.checkBox.rawValue == UInt32(SWOOP_CMD_ROLE_CHECK_BOX))
+        #expect(AccessibilityRole.radioButton.rawValue == UInt32(SWOOP_CMD_ROLE_RADIO_BUTTON))
+        #expect(AccessibilityRole.link.rawValue == UInt32(SWOOP_CMD_ROLE_LINK))
+        #expect(AccessibilityRole.tab.rawValue == UInt32(SWOOP_CMD_ROLE_TAB))
+        #expect(AccessibilityRole.toggleSwitch.rawValue == UInt32(SWOOP_CMD_ROLE_SWITCH))
         #expect(AccessibilityActions.insertText.rawValue == UInt32(SWOOP_CMD_ACTIONS_INSERT_TEXT))
         #expect(AccessibilityActions.press.rawValue == UInt32(SWOOP_CMD_ACTIONS_PRESS))
         #expect(CommandAction.press.rawValue == UInt32(SWOOP_CMD_ACTION_PRESS))
@@ -84,6 +89,42 @@ struct CommandEngineTests {
         #expect(facts.effect == .readFacts)
         #expect(try engine.text(for: facts.requestID) == "héllo wörld")
         #expect(try engine.text(for: 9_999) == nil)
+    }
+
+    @Test("A link label the provider is never shown is never ranked by in a crowded window")
+    func withheldLinkLabelsAreNotRanked() throws {
+        let link: UInt64 = 300
+        func supplied(_ linkLabel: String) throws -> [UInt64] {
+            let engine = try CommandEngine()
+            var capabilities = CapabilitySnapshot()
+            for capability in Capability.allCases { capabilities[capability] = .available }
+            _ = try engine.setCapabilities(capabilities, now: 1)
+            _ = try engine.start(sessionID: 1, targetID: 1, now: 2)
+            _ = try engine.setRemote(connectionID: 1, modelID: 1, available: true, supportsImages: false, now: 3)
+            _ = try engine.setConsent(connectionID: 1, modelID: 1, text: true, images: false, now: 4)
+            let query = try engine.submitRequest("show me the reset page private-token", source: .typed, modelFirst: true, now: 5)
+            #expect(query.effect == .queryElements)
+            func element(_ id: UInt64, _ role: AccessibilityRole, _ actions: AccessibilityActions, _ label: String) -> AccessibilityElement {
+                AccessibilityElement(id: id, parentID: 0, role: role, actions: actions, isEnabled: true, isVisible: true, isSecure: false,
+                                     bounds: CGRect(x: 0, y: Double(id), width: 10, height: 10), label: label)
+            }
+            // More actionable, unnamed buttons than fit, then the link.
+            let elements = (100..<164).map { element($0, .button, [.focus, .press], "Decoration") } + [element(link, .link, [], linkLabel)]
+            let snapshot = AccessibilitySnapshot(scopeID: 1, generation: query.generation, observationSequence: 1, geometryRevision: 0,
+                                                 focus: .unknown, incompleteness: [], elements: elements)
+            let d = try engine.submitElements(snapshot, requestID: query.requestID, generation: query.generation, now: 6)
+            #expect(d.effect == .preparePayload)
+            #expect(d.flags.contains(.partialElements), "a label left out never makes the snapshot incomplete by itself")
+            return try engine.candidates()
+        }
+        for label in ["Reset page", "RESET  page?", "page private-token", "(reset)"] {
+            #expect(try supplied(label).first == link, "a caption the goal names ranks first: \(label)")
+        }
+        // Each would be named by its words alone, ahead of every button.
+        for label in ["//reset/page/private-token", "reset/page?private=token", "reset.page/private-token", "[reset]:page/private-token",
+                      "reset@page.private-token.", "reset.page:private-token"] {
+            #expect(try supplied(label) == Array(100..<164), "ranked as unnamed: \(label)")
+        }
     }
 }
 

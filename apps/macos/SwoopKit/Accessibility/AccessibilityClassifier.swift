@@ -4,7 +4,8 @@ import CoreGraphics
 /// No Accessibility calls, so every rule is unit-tested directly.
 enum AccessibilityClassifier {
     /// Maps an AX role and subrole. `secure` is true for any secure text field,
-    /// whatever role it reports.
+    /// whatever role it reports. A tab button and a switch are told apart from
+    /// a radio button and a check box by their subrole only.
     static func role(axRole: String?, subrole: String?) -> (role: AccessibilityRole, secure: Bool) {
         let secure = subrole == AXName.secureTextFieldSubrole || axRole == AXName.secureTextFieldSubrole
         switch axRole {
@@ -16,6 +17,11 @@ enum AccessibilityClassifier {
             return (subrole == AXName.searchFieldSubrole ? .searchField : .textField, false)
         case "AXTextArea": return (.textArea, secure)
         case "AXScrollArea": return (.scrollArea, secure)
+        case AXName.checkBoxRole: return (subrole == AXName.switchSubrole ? .toggleSwitch : .checkBox, secure)
+        case AXName.switchRole: return (.toggleSwitch, secure)
+        case AXName.radioButtonRole: return (subrole == AXName.tabButtonSubrole ? .tab : .radioButton, secure)
+        case AXName.tabRole: return (.tab, secure)
+        case AXName.linkRole: return (.link, secure)
         default: return (.other, secure)
         }
     }

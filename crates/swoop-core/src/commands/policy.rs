@@ -70,8 +70,12 @@ impl ActionKind {
     }
 
     /// Whether an element with `role` and `actions` can receive this primitive.
+    /// A highlight-only role supports none, whatever operations it claims.
     #[must_use]
     pub fn supported_by(self, role: Role, actions: Actions) -> bool {
+        if role.is_highlight_only() {
+            return false;
+        }
         let role_ok = match self {
             Self::Focus => true,
             Self::Scroll => role == Role::ScrollArea,

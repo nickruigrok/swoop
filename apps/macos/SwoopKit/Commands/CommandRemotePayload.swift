@@ -197,18 +197,101 @@ struct CommandRemotePayload: Sendable {
         case .searchField: "searchField"
         case .textArea: "textArea"
         case .scrollArea: "scrollArea"
+        case .checkBox: "checkBox"
+        case .radioButton: "radioButton"
+        case .link: "link"
+        case .tab: "tab"
+        case .toggleSwitch: "switch"
         case .other, nil: "other"
         }
     }
 
     /// The element's label exactly as the provider may see it, or nil when it
-    /// is secure, has no label, a blank one, or one the provider would reject
-    /// (too long, or a control or format character). An unusable label is
-    /// left out rather than changed, and never invalidates the whole request.
+    /// is secure, has no label, a blank one, one the provider would reject
+    /// (too long, or a control or format character), or a link label that is
+    /// not a descriptive caption. An unusable label is left out rather than
+    /// changed, and never invalidates the whole request.
     static func describedLabel(_ element: AccessibilityElement) -> String? {
         guard !element.isSecure, let label = element.label, !label.allSatisfy(\.isWhitespace),
-              ProviderRequestDraft.isDescribableLabel(label) else { return nil }
+              ProviderRequestDraft.isDescribableLabel(label),
+              !withholdsLinkLabel(element) else { return nil }
         return label
+    }
+
+    /// Whether `element` is a link whose label is never shown to the
+    /// provider, nor handed to the core to rank candidates by, because it is
+    /// not a descriptive caption. A link's title or description often repeats
+    /// its URL, so such a label would disclose what reading `AXURL` would.
+    static func withholdsLinkLabel(_ element: AccessibilityElement) -> Bool {
+        guard element.role == .link, let label = element.label else { return false }
+        return !isDescriptiveCaption(label)
+    }
+
+    /// Whether `text` reads as words alone. This is an allowlist, so anything
+    /// it does not expect withholds the whole caption, and it never tries to
+    /// recognize a URL. After compatibility normalization (a fullwidth `／`
+    /// or `．` is a `/` or `.`), the text is cut into words at whitespace, at
+    /// non-ASCII punctuation and symbols, and at the ASCII punctuation that
+    /// never shapes an address: `!"'(),;<>[]{}|&*-`. Each word, less a leading
+    /// run of `@#$+` and a trailing run of `.?%#+` (and of `:` before a space
+    /// or the end), must then be empty or one of
+    ///
+    /// * letters, marks and digits of any script: `Größe`, `設定を開く`, `C`;
+    /// * digits with one `.` or `:` between them: `2.0`, `10:30`, `16:9`;
+    /// * single letters between dots: `e.g`, `U.S.A`.
+    ///
+    /// So `/`, `\`, `=`, `~`, `_`, an `@` or `:` inside a word, and a dot
+    /// between longer parts (`example.invalid`, `10.0.0.1`, `Node.js`) all
+    /// withhold the caption, wherever they appear in it.
+    static func isDescriptiveCaption(_ text: String) -> Bool {
+        // Domain names also use the ideographic full stop. Compatibility
+        // normalization maps its halfwidth form to the same character.
+        let normalized = text.precomposedStringWithCompatibilityMapping.replacingOccurrences(of: "。", with: ".")
+        let scalars = Array(normalized.unicodeScalars)
+        var start = 0
+        for index in 0...scalars.count {
+            let scalar = index < scalars.count ? scalars[index] : nil
+            guard scalar.map(isCaptionSeparator) ?? true else { continue }
+            let beforeSpace = scalar.map(\.properties.isWhitespace) ?? true
+            guard isCaptionWord(scalars[start..<index], beforeSpace: beforeSpace) else { return false }
+            start = index + 1
+        }
+        return true
+    }
+
+    private static func isCaptionSeparator(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.properties.isWhitespace { return true }
+        if scalar.isASCII { return "!\"'(),;<>[]{}|&*-".unicodeScalars.contains(scalar) }
+        switch scalar.properties.generalCategory {
+        case .connectorPunctuation, .dashPunctuation, .openPunctuation, .closePunctuation, .initialPunctuation,
+             .finalPunctuation, .otherPunctuation, .mathSymbol, .currencySymbol, .modifierSymbol, .otherSymbol: return true
+        default: return false
+        }
+    }
+
+    private static func isCaptionWord(_ word: ArraySlice<Unicode.Scalar>, beforeSpace: Bool) -> Bool {
+        var word = word
+        while let first = word.first, "@#$+".unicodeScalars.contains(first) { word.removeFirst() }
+        while let last = word.last, ".?%#+".unicodeScalars.contains(last) || (last == ":" && beforeSpace) { word.removeLast() }
+        if word.allSatisfy(isWordScalar) { return true }
+        let marks = word.filter { !isWordScalar($0) }
+        if marks.count == 1, let mark = marks.first, mark == "." || mark == ":" {
+            let parts = word.split(separator: mark, omittingEmptySubsequences: false)
+            if parts.count == 2, parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.properties.generalCategory == .decimalNumber } }) {
+                return true
+            }
+        }
+        let parts = word.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count >= 2 && parts.allSatisfy { $0.count == 1 && $0.allSatisfy(\.properties.isAlphabetic) }
+    }
+
+    /// A letter, mark or number of any script.
+    private static func isWordScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
+             .nonspacingMark, .spacingMark, .enclosingMark, .decimalNumber, .letterNumber, .otherNumber: true
+        default: false
+        }
     }
 
     /// `focus searchField "Search": verified`, for the model's next request,
@@ -232,8 +315,10 @@ struct CommandRemotePayload: Sendable {
 
     /// Operations the element exposes. The core still decides what a proposal may do.
     /// Submitting is offered only for the focused field that lists `AXConfirm`.
+    /// A highlight-only role is offered only `highlight`, whatever it reports.
     static func offeredActions(_ element: AccessibilityElement, focused: Bool = false) -> Set<ProposalElementAction> {
         var actions: Set<ProposalElementAction> = [.highlight]
+        if element.role.isHighlightOnly { return actions }
         if element.actions.contains(.focus) { actions.insert(.focus) }
         if element.role == .scrollArea, element.actions.contains(.scroll) { actions.insert(.scroll) }
         if element.role == .menuButton, element.actions.contains(.openMenu) { actions.insert(.openMenu) }
