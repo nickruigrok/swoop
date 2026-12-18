@@ -95,6 +95,8 @@ pub enum FactsError {
     SecureValue,
     InvalidSelection,
     NonFiniteScroll,
+    /// A highlight-only role reported with an operation.
+    UnsupportedActions,
 }
 
 impl Facts {
@@ -103,13 +105,17 @@ impl Facts {
     /// # Errors
     ///
     /// The first [`FactsError`] found: a zero ID, invalid bounds, selection or
-    /// scroll values, an overlong value, or any value for a secure field.
+    /// scroll values, an overlong value, any value for a secure field, or an
+    /// operation on a highlight-only role.
     pub fn validate(&self) -> Result<(), FactsError> {
         if self.element_id == 0 || self.focused_element_id == Some(0) {
             return Err(FactsError::ZeroId);
         }
         if !self.bounds.is_valid() {
             return Err(FactsError::InvalidBounds);
+        }
+        if self.role.is_highlight_only() && self.actions != Actions::NONE {
+            return Err(FactsError::UnsupportedActions);
         }
         if let Some(value) = &self.value {
             if self.secure {

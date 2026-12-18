@@ -155,6 +155,15 @@ enum AXName {
     static let sheetRole = "AXSheet"
     static let menuRole = "AXMenu"
     static let scrollBarRole = "AXScrollBar"
+    static let checkBoxRole = "AXCheckBox"
+    static let radioButtonRole = "AXRadioButton"
+    static let linkRole = "AXLink"
+    static let tabRole = "AXTab"
+    static let switchRole = "AXSwitch"
+    /// A tab of a tab group reports `AXRadioButton` with this subrole.
+    static let tabButtonSubrole = "AXTabButton"
+    /// An on/off switch reports `AXCheckBox` with this subrole.
+    static let switchSubrole = "AXSwitch"
     static let verticalOrientation = "AXVerticalOrientation"
     static let secureTextFieldSubrole = "AXSecureTextField"
     static let searchFieldSubrole = "AXSearchField"

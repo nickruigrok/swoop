@@ -154,7 +154,10 @@ public final class CommandEngine {
 
     /// Answers `QUERY_ELEMENTS`. Elements beyond the ABI cap, or whose label
     /// cannot be passed unchanged, make the snapshot incomplete instead of
-    /// silently changing what uniqueness means.
+    /// silently changing what uniqueness means. A link label the provider is
+    /// never shown is left out, so the core never ranks candidates by a name
+    /// that is then withheld; the local grammar never names links, and native
+    /// checks still compare the full label the snapshot read.
     public func submitElements(_ snapshot: AccessibilitySnapshot, requestID: UInt64, generation: UInt64, now: UInt64) throws(CommandEngineError) -> CommandDecision {
         var complete = snapshot.isComplete
         let maximumElements = Int(SWOOP_CMD_MAX_ELEMENTS)
@@ -171,7 +174,7 @@ public final class CommandEngine {
             raw.role = element.role.rawValue
             raw.actions = element.actions.rawValue
             raw.flags = Self.elementFlags(enabled: element.isEnabled, visible: element.isVisible, secure: element.isSecure)
-            if let label = element.label, !label.isEmpty {
+            if let label = element.label, !label.isEmpty, !CommandRemotePayload.withholdsLinkLabel(element) {
                 let bytes = Array(label.utf8)
                 if bytes.count <= maximumLabel, let offset = UInt32(exactly: labels.count) {
                     raw.label_offset = offset

@@ -42,7 +42,7 @@
 extern "C" {
 #endif
 
-#define SWOOP_COMMANDS_ABI_VERSION 9
+#define SWOOP_COMMANDS_ABI_VERSION 10
 #define SWOOP_CMD_NO_DEADLINE UINT64_MAX
 #define SWOOP_CMD_NO_CAPABILITY UINT32_MAX
 #define SWOOP_CMD_CAPABILITY_SLOTS 16
@@ -263,6 +263,15 @@ typedef int32_t SwoopCommandStatus;
 #define SWOOP_CMD_ROLE_SEARCH_FIELD 5
 #define SWOOP_CMD_ROLE_TEXT_AREA 6
 #define SWOOP_CMD_ROLE_SCROLL_AREA 7
+/* Since 10: highlight-only roles. Report them with no ACTIONS bits (a
+ * snapshot that sets any is rejected); no primitive is ever supported on
+ * them, so Guide can point at them and nothing can act on them. TAB is one
+ * tab of a tab group, SWITCH an on/off switch. */
+#define SWOOP_CMD_ROLE_CHECK_BOX 8
+#define SWOOP_CMD_ROLE_RADIO_BUTTON 9
+#define SWOOP_CMD_ROLE_LINK 10
+#define SWOOP_CMD_ROLE_TAB 11
+#define SWOOP_CMD_ROLE_SWITCH 12
 
 /* Element operations (bits) */
 #define SWOOP_CMD_ACTIONS_FOCUS 1

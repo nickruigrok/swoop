@@ -134,7 +134,10 @@ static void propose(SwoopCommands *h, SwoopCommandDecision *d, uint32_t kind, ui
 
 int main(void) {
     CHECK(swoop_commands_abi_version() == SWOOP_COMMANDS_ABI_VERSION);
-    _Static_assert(SWOOP_COMMANDS_ABI_VERSION == 9, "model-proposed press");
+    _Static_assert(SWOOP_COMMANDS_ABI_VERSION == 10, "highlight-only roles");
+    _Static_assert(SWOOP_CMD_ROLE_CHECK_BOX == 8 && SWOOP_CMD_ROLE_RADIO_BUTTON == 9 && SWOOP_CMD_ROLE_LINK == 10
+                       && SWOOP_CMD_ROLE_TAB == 11 && SWOOP_CMD_ROLE_SWITCH == 12,
+                   "highlight-only roles");
     _Static_assert(SWOOP_CMD_ACTION_PRESS == 5 && SWOOP_CMD_ACTIONS_PRESS == 16, "press primitive");
     _Static_assert(SWOOP_CMD_PROPOSAL_PRESS == 9 && SWOOP_CMD_FACT_LABEL_CHANGED == 2048, "press proposal");
     CHECK_LAYOUT(SWOOP_CMD_STRUCT_CONFIG, SwoopCommandsConfig, 80, 8);

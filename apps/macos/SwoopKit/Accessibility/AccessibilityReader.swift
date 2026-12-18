@@ -179,6 +179,11 @@ struct AccessibilityReader<Backend: AccessibilityBackend> {
     /// `force` is set (the focused element). Returns nil for other roles
     /// after a single role read. For a scroll area, also returns the validated
     /// vertical scroll bar the description relied on.
+    ///
+    /// A highlight-only role (check box, radio button, link, tab, switch) is
+    /// described from its role, state, frame and title or description alone:
+    /// no settable or action query, so it carries no operation, and never its
+    /// value (checked state), URL, placeholder or children's text.
     func describe(_ node: Node, windowFrame: CGRect, force: Bool, processID: pid_t) throws(AXCallError) -> (description: NodeDescription, scrollBar: Node?)? {
         let axRole = try string(AXName.role, of: node)
         let subrole = try string(AXName.subrole, of: node)
@@ -187,7 +192,7 @@ struct AccessibilityReader<Backend: AccessibilityBackend> {
 
         var actions: AccessibilityActions = []
         var scrollBar: Node?
-        if try settable(AXName.focused, of: node) { actions.insert(.focus) }
+        if !role.isHighlightOnly, try settable(AXName.focused, of: node) { actions.insert(.focus) }
         if role.isEditable, !secure, try settable(AXName.selectedText, of: node) { actions.insert(.insertText) }
         var names: [String]?
         // Submitting is offered only where the field itself lists the

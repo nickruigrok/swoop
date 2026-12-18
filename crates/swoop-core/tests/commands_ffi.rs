@@ -311,7 +311,7 @@ fn header_proposal_role_and_capability_codes_match_the_engine() {
     ] {
         check(&d, &format!("SWOOP_CMD_FIELD_{name}"), i64::from(value));
     }
-    for raw in 1..=7 {
+    for raw in 1..=12 {
         let role = swoop_core::commands::Role::from_raw(raw).unwrap();
         check(
             &d,
@@ -457,10 +457,12 @@ fn lifecycle_and_config_validation() {
     // INCOMPLETE_ENUMERATION. Version 7 accepts "find search then type".
     // Version 8 adds submit_goal, whose text the local grammar never reads.
     // Version 9 adds the model-proposed press primitive, the press element
-    // operation and the label-changed fact. A client built against an
-    // earlier version is refused rather than silently misled.
-    assert_eq!(swoop_commands_abi_version(), 9);
-    for old in [3, 4, 5, 6, 7, 8] {
+    // operation and the label-changed fact. Version 10 adds the
+    // highlight-only check box, radio button, link, tab and switch roles. A
+    // client built against an earlier version is refused rather than
+    // silently misled.
+    assert_eq!(swoop_commands_abi_version(), 10);
+    for old in [3, 4, 5, 6, 7, 8, 9] {
         config.abi_version = old;
         assert_eq!(
             // SAFETY: valid config and out pointers.
@@ -1983,6 +1985,80 @@ fn press_through_the_c_abi_refuses_a_relabeled_target_and_bad_inputs() {
     let mut out = d;
     assert_eq!(
         a.submit_elements(&snapshot, &[press_button(1 | 64, 4)], PRESS_LABEL, &mut out),
+        SWOOP_CMD_ERR_INVALID_ARGUMENT
+    );
+}
+
+#[test]
+fn highlight_only_roles_cross_the_boundary_without_operations() {
+    let snapshot_for = |d: &SwoopCommandDecision| SwoopCommandSnapshot {
+        request_id: d.request_id,
+        generation: d.generation,
+        observation_sequence: 1,
+        geometry_revision: 1,
+        focused_element_id: 0,
+        flags: SWOOP_CMD_SNAPSHOT_COMPLETE,
+        reserved: 0,
+    };
+    let control = |id: u64, role: u32, actions: u32| SwoopCommandElement {
+        id,
+        parent_id: 0,
+        bounds: SwoopCommandRect {
+            x: 10.0,
+            y: 40.0 * f64::from(u32::try_from(id).unwrap()),
+            width: 120.0,
+            height: 22.0,
+        },
+        role,
+        actions,
+        flags: element_flag::ENABLED | element_flag::VISIBLE,
+        label_offset: 0,
+        label_length: 0,
+        reserved: 0,
+    };
+    let request = |a: &mut Abi, d: &mut SwoopCommandDecision| {
+        let text = "show me the search field";
+        let now = a.tick();
+        assert_eq!(
+            // SAFETY: a live handle; every pointer comes from a reference or slice.
+            unsafe { swoop_commands_submit_request(a.h, text.as_ptr(), text.len(), 1, now, d) },
+            SWOOP_CMD_OK
+        );
+        assert_eq!(d.effect, Effect::QueryElements as u32);
+    };
+
+    let mut a = Abi::new();
+    let mut d = SwoopCommandDecision::default();
+    request(&mut a, &mut d);
+    let accepted: Vec<_> = (8..=12)
+        .map(|role| control(u64::from(role), role, 0))
+        .collect();
+    assert_eq!(
+        a.submit_elements(&snapshot_for(&d), &accepted, b"", &mut d),
+        SWOOP_CMD_OK
+    );
+    assert_eq!(
+        d.reason,
+        Reason::NotFound as u32,
+        "no search field among them"
+    );
+
+    // An operation on a highlight-only role is a malformed snapshot: refused,
+    // and the task it answers is cancelled.
+    for (role, actions) in [(8, 1), (9, 2), (10, 16), (11, 8), (12, 4)] {
+        request(&mut a, &mut d);
+        let snapshot = snapshot_for(&d);
+        assert_eq!(
+            a.submit_elements(&snapshot, &[control(1, role, actions)], b"", &mut d),
+            SWOOP_CMD_ERR_INVALID_ARGUMENT,
+            "role {role} actions {actions}"
+        );
+    }
+    // A role tag past the last one is rejected at the boundary.
+    request(&mut a, &mut d);
+    let snapshot = snapshot_for(&d);
+    assert_eq!(
+        a.submit_elements(&snapshot, &[control(1, 13, 0)], b"", &mut d),
         SWOOP_CMD_ERR_INVALID_ARGUMENT
     );
 }
