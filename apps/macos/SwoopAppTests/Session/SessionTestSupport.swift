@@ -493,6 +493,7 @@ final class GatedAssistant: CommandRemoteAssistant, @unchecked Sendable {
     private let lock = NSLock()
     private var holding = false
     private var holdingGrants = false
+    private var holdingSelections = false
     private var held: [CheckedContinuation<Void, Never>] = []
 
     init(_ base: any CommandRemoteAssistant) { self.base = base }
@@ -500,11 +501,14 @@ final class GatedAssistant: CommandRemoteAssistant, @unchecked Sendable {
     var isWaiting: Bool { lock.withLock { !held.isEmpty } }
     func holdGrants() { lock.withLock { holdingGrants = true } }
     func holdRevocations() { lock.withLock { holding = true } }
+    /// Holds every later model selection on the remote queue until ``release()``.
+    func holdSelections() { lock.withLock { holdingSelections = true } }
 
     func release() {
         let waiting = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
             holding = false
             holdingGrants = false
+            holdingSelections = false
             defer { held = [] }
             return held
         }
@@ -513,7 +517,8 @@ final class GatedAssistant: CommandRemoteAssistant, @unchecked Sendable {
 
     var generation: ProviderGeneration { get async { await base.generation } }
     func select(_ connection: ProviderConnection?, _ selection: ModelSelection?) async -> ProviderGeneration {
-        await base.select(connection, selection)
+        await waitIfHeld(selecting: true)
+        return await base.select(connection, selection)
     }
     func grantConsent(targetToken: String, allowsImages: Bool, expectedSelection: ModelSelection,
                       expectedGeneration: ProviderGeneration) async throws(ProviderFailure) {
@@ -521,10 +526,10 @@ final class GatedAssistant: CommandRemoteAssistant, @unchecked Sendable {
         try await base.grantConsent(targetToken: targetToken, allowsImages: allowsImages, expectedSelection: expectedSelection,
                                     expectedGeneration: expectedGeneration)
     }
-    private func waitIfHeld(granting: Bool) async {
+    private func waitIfHeld(granting: Bool = false, selecting: Bool = false) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let wait = lock.withLock { () -> Bool in
-                let shouldWait = granting ? holdingGrants : holding
+                let shouldWait = selecting ? holdingSelections : granting ? holdingGrants : holding
                 if shouldWait { held.append(continuation) }
                 return shouldWait
             }

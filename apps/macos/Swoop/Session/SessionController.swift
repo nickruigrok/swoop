@@ -163,6 +163,10 @@ final class SessionController: ObservableObject {
     var onCancelAudio: (@MainActor () -> Void)?
     /// The current push-to-talk press. Its outcome carries it to ``receive(_:press:)``.
     private(set) var voicePress: UInt64 = 0
+    /// A press is recording or finalizing (push to talk is not idle).
+    private var voiceActive = false
+    /// The last press discarded by Correct or Cancel Correction: its late outcome is dropped silently.
+    private var discardedPress: UInt64?
 
     private let dependencies: Dependencies
     private var appInputs: SessionCapabilityInputs
@@ -190,6 +194,8 @@ final class SessionController: ObservableObject {
     var blocksConversation: Bool {
         starting || shutDown || isReturningFocus || grantingConsent || changingGoalImages
             || consentPrompt != nil || pendingConsent != nil || command?.hasQueuedAction == true
+            // Speech never becomes a correction by itself: only a held press or typing gives one.
+            || command?.correction != nil
     }
 
     /// A consent card that waits for the offer to be re-issued (a provider
@@ -376,11 +382,63 @@ final class SessionController: ObservableObject {
 
     // MARK: Requests
 
+    // MARK: Typed draft
+
+    /// What the panel's typed draft was begun for: bound by the edit that
+    /// starts it, cleared when it is sent or emptied. A draft typed for a
+    /// correction is never sent once that correction is gone.
+    private var draftScope: CommandSession.RequestScope?
+
+    /// The panel's request field changed to `text`.
+    func draftEdited(_ text: String) {
+        guard let command else { return }
+        if text.allSatisfy(\.isWhitespace) {
+            draftScope = nil
+        } else if draftScope?.isCorrection != true {
+            // A paste can replace an ordinary draft without clearing it first.
+            // Keep an earlier correction binding until Send or an empty edit.
+            draftScope = command.requestScope
+        }
+        command.draftEdited()
+    }
+
+    /// Send in the panel: binds the draft, synchronously, to what it is sent
+    /// for (see ``CommandSession/scope(forDraftBegunIn:)``), before any task
+    /// runs. Pass the result to ``submit(_:scope:)``. Nil when the draft was
+    /// typed for a correction that was cancelled, dropped or used since:
+    /// nothing is sent, the draft stays for the user to read, and sending it
+    /// again sends it for what is armed then.
+    func bindDraft(_ text: String) -> CommandSession.RequestScope? {
+        guard let command, command.status.isActive, !text.allSatisfy(\.isWhitespace) else { return nil }
+        guard let scope = command.scope(forDraftBegunIn: draftScope ?? command.requestScope) else {
+            draftScope = command.requestScope
+            notice = command.correction == nil
+                ? "This request was typed for a correction that was cancelled, so it was not sent. Send it again to start it as a new goal."
+                : "This request was typed for an earlier correction, so it was not sent. Send it again to use it as the current correction."
+            return nil
+        }
+        draftScope = nil
+        return scope
+    }
+
     /// A typed request. Goes through the same path as a final transcript.
     /// In Act, keyboard focus goes back to the target application first,
     /// because every native step requires it to be frontmost.
-    func submit(_ text: String) async {
+    ///
+    /// - Parameter bound: The scope read when the user sent it (see
+    ///   ``bindDraft(_:)``; nil: now). Checked before anything is superseded:
+    ///   a request sent for a correction dropped meanwhile, or sent as a new
+    ///   goal before Correct, is cancelled and changes nothing.
+    func submit(_ text: String, scope bound: CommandSession.RequestScope? = nil) async {
         guard let command, command.status.isActive, !text.allSatisfy(\.isWhitespace) else { return }
+        // Bound at Send, or now: a correction dropped during the hand-back takes this request with it.
+        let scope = bound ?? command.requestScope
+        guard scope == command.requestScope else {
+            notice = scope.isCorrection
+                ? "The correction you sent was discarded because it was cancelled or the session changed before it started. Nothing was sent."
+                : "The request you sent was discarded because Correct was chosen before it started. Nothing was sent."
+            return
+        }
         let id = beginInteraction()
         let mode = command.status.mode
         notice = nil
@@ -389,7 +447,7 @@ final class SessionController: ObservableObject {
         command.supersedeRequest()
         await withTargetFocus(id, mode: mode) {
             consentCandidate = (text, id)
-            command.submit(text, modelFirst: modelFirst)
+            command.submit(text, modelFirst: modelFirst, scope: scope)
         }
     }
 
@@ -397,6 +455,7 @@ final class SessionController: ObservableObject {
     /// speech never reaches the engine; only listening, release and the
     /// final outcome do.
     func voicePhaseChanged(from old: PushToTalkPhase, to new: PushToTalkPhase) {
+        voiceActive = new.isActive
         if case (.idle, .listening(let trigger)) = (old, new) {
             // A new press supersedes everything waiting, including an earlier
             // press's transcript still waiting for the focus hand-back.
@@ -442,7 +501,7 @@ final class SessionController: ObservableObject {
         guard let command, command.status.isActive else { return }
         let press = press ?? voicePress
         guard press == voicePress else {
-            if case .transcript = outcome {
+            if case .transcript = outcome, press != discardedPress {
                 notice = "A newer spoken request replaced this one, so it was discarded. Nothing was done."
             }
             return
@@ -516,8 +575,8 @@ final class SessionController: ObservableObject {
     func typingCountForExplicitStart() -> UInt64 { dependencies.gate.typingRevisionForExplicitStart() }
 
     /// Escape in the panel: declines a consent card, or cancels the voice
-    /// draft, an approval or running work. Returns false when there is
-    /// nothing to cancel (the panel then treats Escape as Stop).
+    /// draft, an approval or running work, then an armed correction. Returns
+    /// false when there is nothing to cancel (the panel then treats Escape as Stop).
     @discardableResult
     func escape() -> Bool {
         if consentPrompt != nil {
@@ -528,8 +587,13 @@ final class SessionController: ObservableObject {
         let wasReturningFocus = isReturningFocus
         endInteraction()
         guard let command, command.status.isActive else { return wasReturningFocus }
-        guard escapeCancelsWork else { return wasReturningFocus }
-        command.escape()
+        if Self.cancelsWork(command) {
+            command.escape()
+            return true
+        }
+        if wasReturningFocus { return true }
+        guard command.correction != nil else { return false }
+        cancelCorrection()
         return true
     }
 
@@ -537,8 +601,85 @@ final class SessionController: ObservableObject {
     var escapeCancelsWork: Bool {
         if consentPrompt != nil || isReturningFocus { return true }
         guard let command else { return false }
+        return Self.cancelsWork(command) || command.correction != nil
+    }
+
+    private static func cancelsWork(_ command: CommandSession) -> Bool {
         let state = command.status.state
         return command.hasQueuedAction || state == .listening || state == .awaitingApproval || state.isActing
+    }
+
+    // MARK: Mid-task correction
+
+    /// Correct is offered: a model goal is running, waiting for approval or
+    /// interrupted, and nothing else is asking the user first.
+    var canCorrect: Bool {
+        guard let command, !shutDown, !starting, !grantingConsent, !changingGoalImages,
+              consentPrompt == nil, pendingConsent == nil else { return false }
+        return command.canCorrect
+    }
+
+    /// The explicit Correct action, for typing and push to talk alike. Earlier
+    /// work is invalidated at once: an approval or request still waiting for
+    /// the focus hand-back returns to nothing, a pending approval or text
+    /// review is declined, and remote and native work is cancelled. The next
+    /// typed or spoken request is then the correction (see
+    /// ``CommandSession/beginCorrection()``). Which words the user says
+    /// never decides this; only this action does.
+    func beginCorrection() {
+        guard let command, canCorrect else { return }
+        endInteraction()
+        discardVoice(command)
+        notice = nil
+        command.beginCorrection()
+    }
+
+    /// Keeps the stopped goal as it is and takes the next request as a new one.
+    /// A correction still waiting for the focus hand-back, being recorded or
+    /// finalizing is cancelled too: nothing said for it is ever submitted.
+    func cancelCorrection() {
+        guard let command, command.correction != nil else { return }
+        endInteraction()
+        discardVoice(command)
+        command.cancelCorrection()
+        notice = "Correction cancelled. Nothing more was done."
+    }
+
+    /// Correct and Cancel Correction change what the next spoken request
+    /// means, so speech already under way is discarded: hands-free stops (it
+    /// never reopens by itself), the engine stops listening, capture is
+    /// cancelled and a transcript of the current press arriving later is dropped.
+    private func discardVoice(_ command: CommandSession) {
+        conversation?.stop(.user)
+        // Listening ends with CANCEL_AUDIO; a press still queued behind a dispatch is dropped.
+        command.cancelListening()
+        if voiceActive { onCancelAudio?() }
+        // Already discarded, with no press since: keep that press's late outcome silent.
+        if let discardedPress, voicePress == discardedPress &+ 1 { return }
+        discardedPress = voicePress
+        voicePress &+= 1
+    }
+
+    /// The command session dropped an armed correction without using it:
+    /// its scope changed (window images, consent, model, mode, window or
+    /// session), or Cancel Correction. Whatever was started for it returns
+    /// to nothing, the same as Cancel Correction: a request or transcript
+    /// waiting for the focus hand-back, the press being recorded or
+    /// finalized and its late transcript. Nothing said or typed for it is
+    /// ever submitted, as a correction or as a new goal.
+    private func correctionDropped(inputDiscarded: Bool) {
+        guard !shutDown, let command else { return }
+        let discarded = inputDiscarded || voiceActive || isReturningFocus
+        endInteraction()
+        discardVoice(command)
+        notice = discarded
+            ? "The correction in progress was discarded because the session changed. Nothing was sent."
+            : "The correction was discarded because the session changed. Nothing was sent."
+    }
+
+    /// A notice for a change that also dropped the armed correction.
+    private static func dropping(_ hadCorrection: Bool, _ message: String) -> String {
+        hadCorrection ? message + " The correction in progress was discarded and nothing was sent for it." : message
     }
 
     /// Resumes exactly the interruption the user saw: a newer interruption,
@@ -555,10 +696,11 @@ final class SessionController: ObservableObject {
         }
     }
 
-    /// Resume is offered: the engine allows it and no replacement superseded that interruption.
+    /// Resume is offered: the engine allows it, no replacement superseded that
+    /// interruption and no correction of it is armed (Cancel Correction first).
     var canResume: Bool {
-        guard let status = command?.status else { return false }
-        return status.allowsResume
+        guard let command else { return false }
+        return command.status.allowsResume && command.correction == nil
     }
 
     /// Guide or Act. Act is offered only when every Act capability is
@@ -792,8 +934,30 @@ final class SessionController: ObservableObject {
         guard let command, let offer = command.remote.consentOffer, modelFirst, command.remote.consentsToText,
               offer.imagesAvailable, !shutDown, !grantingConsent, !changingGoalImages else { return false }
         if goalImagesEnabled { return true }
+        guard goalImageRestriction == nil else { return false }
         let state = command.status.state
         return (state == .ready || state == .interrupted) && !command.hasQueuedAction && !isReturningFocus && consentPrompt == nil
+    }
+
+    /// Turning window images on waits while a correction is armed, while an
+    /// interrupted corrected task's last dispatch is not reported yet (the
+    /// report decides whether it can be resumed), or while a corrected task
+    /// can still be resumed: the wider grant would drop the correction (or
+    /// the context its task is resumed with). Turning them off stays
+    /// possible, and says what it drops.
+    var goalImageRestriction: String? {
+        guard let command, !goalImagesEnabled else { return nil }
+        if command.correction != nil {
+            return "Finish or cancel the correction before turning on window images."
+        }
+        guard command.correctedGoal != nil else { return nil }
+        if command.status.state == .interrupted, command.hasUnreportedDispatch {
+            return "Wait until the interrupted step of the corrected task is reported before turning on window images."
+        }
+        if command.status.allowsResume {
+            return "Resume the corrected task or start a new request before turning on window images."
+        }
+        return nil
     }
 
     /// The explicit, per-session opt-in (or opt-out) to window images for
@@ -804,7 +968,13 @@ final class SessionController: ObservableObject {
     /// consent at once: a capture in progress is cancelled and nothing it
     /// took is used. Never captures or sends anything by itself.
     func setGoalImages(_ enabled: Bool) async {
-        guard let command, enabled != goalImagesEnabled, canChangeGoalImages, let offer = command.remote.consentOffer else { return }
+        guard let command, enabled != goalImagesEnabled else { return }
+        // Read when the change runs, not when the toggle was drawn: Correct may have come first.
+        if enabled, let restriction = goalImageRestriction {
+            notice = restriction
+            return
+        }
+        guard canChangeGoalImages, let offer = command.remote.consentOffer else { return }
         if enabled {
             if let refusal = dependencies.privacy?.remoteRefusal {
                 notice = PayloadImageWithholding.privacy(refusal).message
@@ -818,6 +988,7 @@ final class SessionController: ObservableObject {
         }
         changingGoalImages = true
         defer { changingGoalImages = false }
+        let hadCorrection = command.correction != nil
         endInteraction()
         do throws(ProviderFailure) {
             try await command.grantConsent(offer, allowingImages: enabled, reviewingText: command.remote.reviewsText)
@@ -825,25 +996,32 @@ final class SessionController: ObservableObject {
             guard enabled else {
                 // Fail closed: images must stop even if the narrower change failed.
                 await command.revokeConsent()
-                notice = "Window images couldn't be turned off on their own, so remote help was withdrawn for this session. Nothing more is sent."
+                notice = Self.dropping(hadCorrection, "Window images couldn't be turned off on their own, so remote help was withdrawn for this session. Nothing more is sent.")
                 return
             }
-            notice = "Window images were not turned on: \(error.userMessage) Nothing was captured or sent."
+            guard command.remote.consentsToText else {
+                // Refused after the coordinator recorded it: withdrawn entirely (fail closed).
+                notice = "Window images were not turned on, and remote help was withdrawn for this session. Nothing was captured or sent."
+                return
+            }
+            // Held back for a corrected task that changed meanwhile: say why, as the toggle does.
+            notice = goalImageRestriction ?? "Window images were not turned on: \(error.userMessage) Nothing was captured or sent."
             return
         }
         guard !shutDown else { return }
         notice = enabled
             ? "Each model step now asks for a fresh image of this window. You approve every image before it is sent."
-            : "Window images are off. Model steps send text only."
+            : Self.dropping(hadCorrection, "Window images are off. Model steps send text only.")
     }
 
     /// Withdraws remote help for this session. Pending remote work is cancelled.
     func revokeConsent() async {
         guard let command else { return }
+        let hadCorrection = command.correction != nil
         endInteraction()
         consentPrompt = nil
         await command.revokeConsent()
-        notice = "Remote help permission was withdrawn for this session."
+        notice = Self.dropping(hadCorrection, "Remote help permission was withdrawn for this session.")
     }
 
     // MARK: Privacy
@@ -945,6 +1123,7 @@ final class SessionController: ObservableObject {
         guard let command else { return }
         command.onDecision = { [weak self] decision in self?.decided(decision) }
         command.onTyping = { [weak self] in self?.typingObserved() }
+        command.onCorrectionDropped = { [weak self] discarded in self?.correctionDropped(inputDiscarded: discarded) }
         command.onCancelAudio = { [weak self] in
             guard let self, !self.endingStaleListening else { return }
             self.onCancelAudio?()

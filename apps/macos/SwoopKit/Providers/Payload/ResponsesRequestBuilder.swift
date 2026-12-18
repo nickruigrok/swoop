@@ -72,6 +72,13 @@ enum ResponsesRequestBuilder {
         if let exchange = draft.previousExchange {
             context["previous_exchange"] = ["request": exchange.request, "response": exchange.response]
         }
+        if let correction = draft.correction {
+            context["correction"] = [
+                "earlier_goals": correction.earlierGoals,
+                "verified_progress": correction.verifiedProgress,
+                "last_step_uncertain": correction.lastStepUncertain,
+            ] as [String: Any]
+        }
         guard let text = String(data: try serialize(context), encoding: .utf8) else { throw .invalidRequest(.payload) }
         return text
     }

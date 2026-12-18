@@ -116,8 +116,8 @@ private final class HandsFreeHarness {
     private var outcomes: [(VoiceOutcome, UInt64)] = []
     private var subscriptions: Set<AnyCancellable> = []
 
-    init(takeover: Bool = true, exemption: TalkShortcutExemption? = nil) {
-        session = SessionHarness(takeover: takeover, exemption: exemption)
+    init(takeover: Bool = true, connections: ConnectionsController? = nil, exemption: TalkShortcutExemption? = nil) {
+        session = SessionHarness(takeover: takeover, connections: connections, exemption: exemption)
         pushToTalk = PushToTalkController(engine: engine, scheduler: clock)
         conversation = VoiceConversationController(pushToTalk: pushToTalk, scheduler: clock, readback: readback)
         let controller = session.controller
@@ -901,5 +901,108 @@ struct SessionHandsFreeTests {
         await h.settle()
         #expect(h.handle.closed)
         #expect(h.command.status.state == .ready)
+    }
+
+    // MARK: Correction
+
+    private static let goal = "Put Ontario in the search field."
+
+    /// A model goal in Act under text consent, its first step waiting for approval.
+    private func goalAwaitingApproval(_ steps: [ScriptedProvider.Step]) async throws -> (SessionRemoteFixture, HandsFreeHarness) {
+        let remote = SessionRemoteFixture(steps: steps)
+        await remote.ready()
+        let h = HandsFreeHarness(connections: remote.connections)
+        // As SessionModel wires it: the engine's audio cancel cancels push to talk.
+        let pushToTalk = h.pushToTalk
+        h.session.controller.onCancelAudio = { pushToTalk.cancel(.interrupted) }
+        #expect(await h.session.start())
+        await h.session.act()
+        h.session.controller.setModelFirst(true)
+        await h.session.submit(Self.goal)
+        let prompt = try #require(h.session.controller.consentPrompt)
+        await h.session.controller.allowRemoteAndSend(prompt, allowingImages: false, reviewingText: false)
+        await h.settle()
+        try #require(h.command.approval != nil)
+        return (remote, h)
+    }
+
+    @Test("Correct ends hands-free: rejecting the approval never reopens the microphone, so speech never becomes the correction")
+    func correctStopsHandsFree() async throws {
+        let (remote, h) = try await goalAwaitingApproval([.respond(sessionProposal("focus", element: "e1"))])
+        #expect(h.conversation.start())
+        await h.settle()
+        #expect(h.conversation.phase == .awaitingApproval)
+        #expect(h.engine.handles.isEmpty)
+
+        h.session.controller.beginCorrection()
+        await h.settle()
+        #expect(h.command.approval == nil, "the approval was declined")
+        #expect(h.command.correction != nil)
+        #expect(h.conversation.phase == .off)
+        #expect(h.session.controller.blocksConversation, "hands-free waits while a correction is armed")
+        for _ in 0..<5 {
+            h.clock.advance(by: h.conversation.configuration.turnGapNanoseconds)
+            await h.settle()
+        }
+        #expect(h.engine.handles.isEmpty, "the microphone never reopened")
+
+        // Starting hands-free again while armed never opens the microphone either.
+        #expect(h.conversation.start())
+        for _ in 0..<5 {
+            h.clock.advance(by: h.conversation.configuration.turnGapNanoseconds)
+            await h.settle()
+        }
+        #expect(h.conversation.phase == .waiting)
+        #expect(h.engine.handles.isEmpty)
+        #expect(h.command.status.state != .listening)
+
+        h.session.controller.cancelCorrection()
+        await h.settle()
+        #expect(h.conversation.phase == .off, "Cancel Correction ends hands-free; it never restarts by itself")
+        h.clock.advance(by: 60_000_000_000)
+        await h.settle()
+        #expect(h.engine.handles.isEmpty)
+        #expect(await remote.bodies.count == 1, "nothing was sent")
+        #expect(h.session.accessibility.performed.isEmpty)
+    }
+
+    enum PressPhase: String, CaseIterable, CustomTestStringConvertible {
+        case recording, finalizing
+        var testDescription: String { rawValue }
+    }
+
+    @Test("Cancel Correction while a held press records or finalizes stops capture and listening; its late transcript is discarded",
+          arguments: PressPhase.allCases)
+    func cancelCorrectionDiscardsPress(_ phase: PressPhase) async throws {
+        let (remote, h) = try await goalAwaitingApproval([.respond(sessionProposal("focus", element: "e1"))])
+        h.session.controller.beginCorrection()
+        await h.settle()
+        try #require(h.command.correction != nil)
+
+        #expect(h.pushToTalk.press(.holdButton))
+        await h.settle()
+        let handle = h.handle
+        #expect(h.command.status.state == .listening)
+        handle.events(.partial("Use Quebec"))
+        if phase == .finalizing {
+            h.pushToTalk.release(.holdButton)
+            await h.settle()
+            #expect(h.pushToTalk.phase == .finalizing(.holdButton))
+            #expect(h.command.status.state == .listening, "the engine waits for the final transcript")
+        }
+
+        h.session.controller.cancelCorrection()
+        #expect(h.pushToTalk.phase == .idle, "capture is cancelled at once")
+        #expect(handle.closed)
+        #expect(h.command.status.state != .listening, "the engine stopped listening")
+        #expect(h.command.correction == nil)
+        handle.events(.final("Use Quebec."))
+        if phase == .recording { h.pushToTalk.release(.holdButton) }
+        await h.settle()
+        #expect(h.session.controller.notice == "Correction cancelled. Nothing more was done.")
+        #expect(h.session.controller.lastRequest == Self.goal, "the spoken correction was never submitted")
+        #expect(await remote.bodies.count == 1, "nothing was sent")
+        #expect(h.command.approval == nil)
+        #expect(h.session.accessibility.performed.isEmpty)
     }
 }
