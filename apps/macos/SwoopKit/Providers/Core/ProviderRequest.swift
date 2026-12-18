@@ -20,7 +20,9 @@ public struct ProviderRequestID: Hashable, Sendable, CustomStringConvertible {
 /// What a proposal may do with an element. A model can only pick from the
 /// kinds the local resolver offered for that element.
 public enum ProposalElementAction: String, Codable, Sendable, CaseIterable {
-    case highlight, focus, scroll, openMenu, insertUserText
+    case highlight, focus, scroll, openMenu, insertUserText, press
+    /// Submit the focused field (`AXConfirm`). Offered only for that field.
+    case confirmField
 }
 
 /// A minimal, approved description of one element. `id` is ephemeral and
@@ -32,6 +34,9 @@ public struct ProposalElement: Hashable, Sendable {
     public let role: String
     public let label: String?
     public let actions: Set<ProposalElementAction>
+    /// Window-local points, never an absolute desktop position.
+    var windowBounds: CGRect?
+    var focused: Bool?
 
     public init(id: String, role: String, label: String?, actions: Set<ProposalElementAction>) {
         self.id = id
@@ -71,11 +76,20 @@ public struct ApprovedImage: Hashable, Sendable {
     }
 }
 
+/// Only the last answered text turn, scoped to one consent grant.
+struct PreviousExchange: Hashable, Sendable {
+    let request: String
+    let response: String
+}
+
 /// Everything a remote request may contain. Built by the session from the
 /// final user instruction and approved semantic facts. The coordinator adds
 /// the generation, request ID and deadline.
 public struct ProviderRequestDraft: Hashable, Sendable {
     public var instruction: String
+    var previousExchange: PreviousExchange?
+    var mode: CommandMode?
+    var partialElements = false
     public var elements: [ProposalElement]
     public var userTexts: [UserTextReference]
     /// Short local summaries of relevant earlier outcomes, such as "focus e2: verified".
@@ -130,19 +144,32 @@ extension ProviderRequestDraft {
         }
     }
 
+    /// Whether `label` may be described to a provider exactly as it is: the
+    /// element-label rule ``validate()`` enforces. Accessibility labels may
+    /// hold characters this rejects (such as the zero-width joiner in many
+    /// emoji), so the payload omits such a label instead of altering it.
+    static func isDescribableLabel(_ label: String) -> Bool {
+        label.count <= ProviderRequestLimits.elementLabelCharacters && !hasControlCharacters(label)
+    }
+
     /// Rejects anything malformed instead of truncating it.
     func validate() throws(ProviderFailure) {
         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, instruction.utf8.count <= ProviderRequestLimits.instructionBytes,
               !Self.hasControlCharacters(instruction) else { throw .invalidRequest(.instruction) }
+        if let exchange = previousExchange {
+            guard exchange.request.utf8.count <= ProviderRequestLimits.instructionBytes,
+                  exchange.response.utf8.count <= 500,
+                  !Self.hasControlCharacters(exchange.request),
+                  !Self.hasControlCharacters(exchange.response) else { throw .invalidRequest(.instruction) }
+        }
         guard elements.count <= ProviderRequestLimits.elementCount else { throw .invalidRequest(.elements) }
         var elementIDs = Set<String>()
         for element in elements {
             guard Self.isValidID(element.id), elementIDs.insert(element.id).inserted,
                   (1...32).contains(element.role.count),
                   element.role.unicodeScalars.allSatisfy({ CharacterSet.letters.contains($0) && $0.isASCII }),
-                  (element.label?.count ?? 0) <= ProviderRequestLimits.elementLabelCharacters,
-                  !Self.hasControlCharacters(element.label ?? "") else { throw .invalidRequest(.elements) }
+                  element.label.map(Self.isDescribableLabel) ?? true else { throw .invalidRequest(.elements) }
         }
         guard userTexts.count <= ProviderRequestLimits.userTextCount else { throw .invalidRequest(.userText) }
         var textIDs = Set<String>()

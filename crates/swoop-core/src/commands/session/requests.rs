@@ -8,7 +8,8 @@ use crate::commands::{
 };
 
 use super::{
-    CommandSession, IN_FLIGHT, Pending, Task, describe_action, next_id, refusal, task_mut,
+    CommandSession, IN_FLIGHT, Interpretation, Pending, Task, describe_action, next_id, refusal,
+    task_mut,
 };
 
 impl CommandSession {
@@ -33,8 +34,10 @@ impl CommandSession {
             return Ok(d);
         }
         match grammar::parse(text) {
-            Ok(intent) => self.begin_task(text, Some(intent), now),
-            Err(ParseError::Unrecognized) => self.begin_task(text, None, now),
+            Ok(intent) => self.begin_task(text, Some(intent), Interpretation::LocalFirst, now),
+            Err(ParseError::Unrecognized) => {
+                self.begin_task(text, None, Interpretation::LocalFirst, now)
+            }
             Err(error) => {
                 let attempted = grammar::attempted_intent(text);
                 Ok(self.reject_submission(now, parse_reason(error), attempted))
@@ -59,6 +62,14 @@ impl CommandSession {
     /// verification rules, and a verified step re-observes the window before
     /// the next proposal. Budgets, takeover and interruption apply unchanged.
     ///
+    /// With image consent (the session's explicit image opt-in, which the
+    /// model must support and visual capture must allow), every payload of a
+    /// goal asks for one freshly captured image of the selected window, also
+    /// when the snapshot is complete: each re-planned step asks again and
+    /// never reuses an earlier image. Every image payload stops for its own
+    /// approval, and a rectangle the model proposes in that image is only
+    /// ever a highlight, in Guide and Act alike.
+    ///
     /// # Errors
     ///
     /// As for [`CommandSession::submit_request`].
@@ -72,7 +83,7 @@ impl CommandSession {
             return Ok(d);
         }
         match grammar::validate_goal(text) {
-            Ok(goal) => self.begin_task(goal, None, now),
+            Ok(goal) => self.begin_task(goal, None, Interpretation::ModelFirst, now),
             Err(error) => Ok(self.reject_submission(now, parse_reason(error), IntentKind::Open)),
         }
     }
@@ -132,6 +143,7 @@ impl CommandSession {
         &mut self,
         text: &str,
         intent: Option<Intent>,
+        interpretation: Interpretation,
         now: u64,
     ) -> Result<Decision, CommandError> {
         let active = self.active_mut()?;
@@ -139,6 +151,7 @@ impl CommandSession {
         active.task = Some(Task::new(
             grammar::trim_horizontal(text).to_owned(),
             intent,
+            interpretation,
             now,
         ));
         let mut d = self.begin_resolution(now, Reason::None);
@@ -205,6 +218,7 @@ impl CommandSession {
             return Ok(d);
         }
         let current = self.generation;
+        let model_refusal = self.model_refusal();
         let Some(task) = task_mut(&mut self.active) else {
             return Ok(self.stale());
         };
@@ -215,6 +229,9 @@ impl CommandSession {
             } if *id == request_id && generation == current => action.clone(),
             _ => return Ok(self.stale()),
         };
+        if let Some((reason, capability)) = model_refusal {
+            return Ok(self.cancel_model_work(now, reason, capability));
+        }
         if facts.validate().is_err() {
             return Err(self.abort(now, "invalid element facts"));
         }
@@ -234,6 +251,10 @@ impl CommandSession {
         let mut d = self.decision(Effect::RequestApproval, Reason::ApprovalRequired);
         d.approval_id = approval_id;
         describe_action(&mut d, &action);
+        // The prompt shows exactly the field contents that would be submitted.
+        if action.kind == crate::commands::ActionKind::ConfirmField {
+            d.text_length = super::text_len(self.text_for(approval_id));
+        }
         Ok(d)
     }
 
@@ -254,6 +275,7 @@ impl CommandSession {
         if let Some(d) = self.expire(now) {
             return Ok(d);
         }
+        let model_refusal = self.model_refusal();
         let Some(task) = self.task_mut() else {
             return Ok(self.stale());
         };
@@ -264,6 +286,11 @@ impl CommandSession {
                 facts,
                 ..
             } if id == approval_id => {
+                // An approval for model work is single-use and never outlives
+                // the consent, provider or credentials it was proposed under.
+                if let Some((reason, capability)) = model_refusal {
+                    return Ok(self.cancel_model_work(now, reason, capability));
+                }
                 task.unpause(now);
                 task.pending = Pending::Dispatch {
                     action: action.clone(),

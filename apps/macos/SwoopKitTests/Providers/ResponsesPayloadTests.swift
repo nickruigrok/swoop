@@ -8,6 +8,16 @@ struct ResponsesPayloadTests {
     let model = ModelID("gpt-test-model")!
     let connection = ProviderConnection(kind: .openAIAPIKey, label: "Synthetic key")
 
+    @Test("The model is told when only part of the window was supplied")
+    func partialWindow() throws {
+        var draft = ProposalFixtures.draft()
+        let complete = try ResponsesRequestBuilder.contextText(for: draft)
+        #expect(!complete.contains("partial_elements"))
+        draft.partialElements = true
+        let partial = try ResponsesRequestBuilder.contextText(for: draft)
+        #expect(try object(Data(partial.utf8))["partial_elements"] as? Bool == true)
+    }
+
     private func prepared(image: ApprovedImage? = nil) throws -> PreparedProviderRequest {
         let request = ProposalFixtures.request(image: image)
         let selection = ModelSelection(connectionID: connection.id, modelID: model)

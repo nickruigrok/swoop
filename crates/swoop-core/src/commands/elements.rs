@@ -59,6 +59,13 @@ impl Role {
         matches!(self, Self::TextField | Self::SearchField | Self::TextArea)
     }
 
+    /// A single-line editable field: the only roles that may be submitted
+    /// with [`super::ActionKind::ConfirmField`]. A text area never is.
+    #[must_use]
+    pub fn is_single_line_field(self) -> bool {
+        matches!(self, Self::TextField | Self::SearchField)
+    }
+
     /// A labeled control a user can name in "click {label}".
     #[must_use]
     pub fn is_control(self) -> bool {
@@ -76,7 +83,13 @@ impl Actions {
     pub const SCROLL: Self = Self(2);
     pub const OPEN_MENU: Self = Self(4);
     pub const INSERT_TEXT: Self = Self(8);
-    const ALL: u32 = 15;
+    /// The control's default press operation (`AXPress` on macOS). Reported
+    /// only for an actionable plain button (role `Button`).
+    pub const PRESS: Self = Self(16);
+    /// The field explicitly exposes a confirm (submit) operation (`AXConfirm`).
+    /// Reported only for non-secure single-line fields.
+    pub const CONFIRM: Self = Self(32);
+    const ALL: u32 = 63;
 
     /// Rejects unknown bits.
     #[must_use]

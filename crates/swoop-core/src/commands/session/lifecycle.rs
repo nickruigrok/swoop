@@ -105,10 +105,10 @@ impl CommandSession {
         if !capabilities.get(Capability::TargetSelection).is_available() {
             return self.end_session(Reason::TargetLost);
         }
-        let (image_work, remote_work, query_pending) = match &active.task {
+        let (image_work, model_work, query_pending) = match &active.task {
             Some(task) => (
-                task.image_work(),
-                task.pending.is_remote(),
+                task.image_sent || task.image_work(),
+                task.model_driven(),
                 matches!(task.pending, Pending::Query { .. }),
             ),
             None => (false, false, false),
@@ -140,13 +140,16 @@ impl CommandSession {
             active.mode = Mode::Guide;
             self.generation += 1;
         }
-        // Remote work ends because the credentials went; the reason and the
-        // capability say so together. A simultaneous Act loss shows as the
-        // decision's mode (Guide).
-        if credential_lost && remote_work {
-            let mut d = self.finish(now, Effect::Explain, Reason::RemoteUnavailable);
-            d.capability = Some(Capability::CredentialStorage);
-            return d;
+        // Model work (remote requests and every step planned from a
+        // proposal) ends because the credentials, and with them consent,
+        // went; the reason and the capability say so together. A
+        // simultaneous Act loss shows as the decision's mode (Guide).
+        if credential_lost && model_work {
+            return self.cancel_model_work(
+                now,
+                Reason::RemoteUnavailable,
+                Some(Capability::CredentialStorage),
+            );
         }
         if let Some(missing) = act_lost {
             // A draft dictated in Act is discarded with the mode it was

@@ -7,9 +7,9 @@ Swoop is a lightweight, native macOS menu-bar assistant for working in one selec
 ## What works today
 
 - **Menu-bar app** with Start, Settings and Quit. Launch requests no permissions and does not use the microphone, capture the screen or open network connections.
-- **Window selection.** The window that was frontmost before Swoop opened is preselected. You always confirm the target. Swoop excludes its own windows.
-- **Session panel** with Guide mode, the default. Guide highlights a matching control. Act requires Accessibility and reliable input observation. It can focus, scroll one step, open a supported menu or insert your text after approval. Stop is always available.
-- **Push to talk.** Choose Enable Voice to grant microphone and speech access. Hold the panel button or set a talk shortcut in Settings. Recognition requires on-device support. Typing remains available if recognition is unavailable.
+- **Window selection.** The window that was frontmost before Swoop opened is preselected. Switch Window starts a new Guide session. You can bring an unsent draft, but approvals and remote consent end with the old session.
+- **Session panel** with Guide mode, the default. Guide highlights a matching control. Act requires Accessibility and reliable input observation. It can focus, scroll, open a supported menu or insert your text. With a verified model it can also press a labeled button or submit a focused field if the app exposes that operation. Every model action requires approval. A button press ends the task with an unverified result.
+- **Voice.** Enable on-device speech recognition, then hold the talk button or shortcut for one request. [Hands-free mode](#hands-free-mode) listens for successive requests, even while another app is active.
 - **Visual diagnostics** for developers. Captures only the selected window and outlines changed regions over it. It also shows observation decisions, suppressed updates, frame age, retained buffers and memory. You can slow down a simulated consumer to confirm that skipped frames lose no changes, and release the capture to see it stop after 500 ms.
 - **Portable decision engine** written in Rust with no dependencies outside the standard library. It covers changed-region accumulation, motion classification, capture lifecycle geometry transforms and command policy. A small versioned C ABI connects it to Swift. CI targets macOS, Linux and Windows for the core tests and synthetic traces. The native app currently targets macOS only.
 - **Fixture app.** A deterministic test window with a search field, two identically labeled buttons, a Filters menu, a scrolling list, a secure field, a spinner, a delayed result and a custom-drawn surface whose accessibility labels can be hidden.
@@ -19,7 +19,7 @@ Swoop is a lightweight, native macOS menu-bar assistant for working in one selec
 - **One window, explicit scope.** Swoop observes only the window you select and never silently widens to a display.
 - **Local first.** The current build needs no account or network. Remote assistance requires a verified model and session consent. Images require separate opt-in and approval for each transfer.
 - **You stay in control.** Guide is the default. Swoop rechecks targets before acting and looks for evidence afterward. Physical takeover cancels pending actions. It cannot undo a native operation already submitted.
-- **Nothing kept.** No screen content, audio, transcripts or typed text in logs or history. No analytics, update checks or launch at login.
+- **No local conversation history.** Swoop keeps one text exchange in memory for a follow-up when using model interpretation. New Topic clears it. Swoop keeps screen content, audio, transcripts and typed text out of logs. No analytics, update checks or launch at login.
 
 ## Requirements
 
@@ -49,9 +49,21 @@ Xcode users can open `apps/macos/Swoop.xcodeproj` and run the **Swoop** or **Swo
 3. Enter `show me the search field`. Check that Swoop highlights the field without changing its contents. Try `scroll down` to see the direction and target.
 4. Choose **Stop** to end the session.
 
+### Hands-free mode
+
+Choose **Start Hands-Free** to listen for successive requests. The microphone pauses for approvals. Switching the selected window, typing in Swoop’s request field or choosing **Stop Hands-Free** ends the conversation. Restart it explicitly to listen again.
+
+**Without Input Monitoring, typing in another app won’t stop hands-free.** With monitoring active, typing elsewhere ends hands-free even during readback or between turns. Swoop stops speaking and discards any transcript it hasn’t submitted. A request already submitted can keep running.
+
+Swoop counts key presses without retaining which keys you pressed. The talk shortcut switches to push-to-talk. When you start hands-free, Swoop clears any pending modifier press. After that, pressing Command, Option, Shift or Control starts a possible shortcut. You can add more modifiers. Releasing any key before completing the shortcut counts as typing. Holding a modifier alone won’t keep the microphone closed.
+
+With a function-key talk shortcut such as F5, Fn follows the same modifier rules. Otherwise, pressing or releasing Fn counts as typing, even if you were already holding it when you started hands-free.
+
 ### Optional model connections
 
 Open Settings to configure an eligible ChatGPT plan or a separately billed OpenAI API key. Pick a model or enter its ID, then run its capability test. This contacts the provider and can consume quota or incur charges. Test image support separately if needed. Switching models clears consent. Swoop never switches billing sources automatically.
+
+With a verified model available, Swoop defaults to interpreting typed and spoken goals with that model. It asks for consent before sending a request. Text review starts on. Each image requires separate approval. Choose **Keep Local** to use the limited offline command set. If a model rejects native structured output, test **JSON by instructions**. Both formats use the same local validation.
 
 ### Try the observation demo
 

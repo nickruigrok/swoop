@@ -29,6 +29,16 @@ final class SessionModel: ObservableObject {
     @Published var showOverlay = true {
         didSet { overlay?.isVisible = showOverlay }
     }
+    /// What happened in the window this session was switched from (the user
+    /// took over, the last action may have taken effect). Shown until dismissed.
+    @Published private(set) var handoffNotice: String?
+    /// The user is choosing another window. This session keeps its window
+    /// until a new one is confirmed.
+    @Published private(set) var isChoosingTarget = false
+    /// Opens the window picker to switch this session's window.
+    var onSwitchTarget: (() -> Void)?
+    /// Closes that picker and keeps this window.
+    var onCancelSwitch: (() -> Void)?
 
     /// Called once when the session ends, with a message for the next Start
     /// when the session ended on its own (window closed, permission lost).
@@ -40,15 +50,26 @@ final class SessionModel: ObservableObject {
     /// Kept apart from `subscriptions`, which `bind` may replace.
     private var privacySubscriptions: Set<AnyCancellable> = []
     private var voicePhase: PushToTalkPhase = .idle
+    /// Bumped whenever the command status changes, so hands-free reads a
+    /// response aloud only once and never an earlier one.
+    private var responseSerial: UInt64 = 0
+    private var lastStatus: CommandStatus?
+    private var conversationSyncScheduled = false
     private var endNotice: String?
     /// The ending status said the last action may have taken effect.
     private var endedUncertain = false
     /// Ends the session once on Stop, panel close, lock, sleep or permission loss.
     private lazy var termination = SessionTermination { [weak self] reason in self?.finish(reason: reason) }
 
+    /// - Parameters:
+    ///   - draft: a request the user chose to bring from the previous window.
+    ///     Shown for editing; never sent on its own.
+    ///   - handoffNotice: what happened in the previous window, if switched.
     init(target: WindowDescriptor, voice: VoiceServices, connections: ConnectionsController?,
-         exclusions: ExcludedApplicationsStore) {
+         exclusions: ExcludedApplicationsStore, draft: String = "", handoffNotice: String? = nil) {
         self.target = target
+        self.draft = draft
+        self.handoffNotice = handoffNotice
         self.voice = voice
         self.connections = connections
         // Resolved once from the selected process. Unknown fails closed: no remote help.
@@ -59,8 +80,11 @@ final class SessionModel: ObservableObject {
         let service = SystemAccessibilityService(gate: gate)
         let accessibility = ScopeRecordingAccessibility(service)
         let exemption = TalkShortcutExemption()
-        let takeover = TakeoverMonitor(source: EventTapInputSource(keyFilter: exemption.matches), gate: gate,
-                                       exemption: exemption.isExempt)
+        let stopSignal = SessionStopSignal()
+        let input = EventTapInputSource(onDoubleEscape: {
+            Task { @MainActor in stopSignal.session?.end() }
+        }, keyFilter: exemption.matches)
+        let takeover = TakeoverMonitor(source: input, gate: gate, exemption: exemption.isExempt)
         let activity = CaptureActivity()
         let ledger = PayloadImageLedger { capturing in activity.isCapturing = capturing }
         let imageSource = SessionImageSource(
@@ -80,6 +104,7 @@ final class SessionModel: ObservableObject {
             }, privacy: privacy,
             handBackStatus: { await service.handBackStatus(geometry: $0) },
             sequencer: Self.commandSequencer))
+        stopSignal.session = self
         _ = termination // observe lock and sleep from the start
         voice.attach(self)
         bind(exemption: exemption, activity: activity)
@@ -100,12 +125,39 @@ final class SessionModel: ObservableObject {
 
     var isEnded: Bool { termination.isEnded }
     var command: CommandSession? { controller.command }
+    var conversation: VoiceConversationController { voice.conversation }
 
     /// Scopes Accessibility and starts in Guide. Prompts for nothing and
     /// contacts no provider.
     func start() async {
         guard !isEnded else { return }
         await controller.start()
+    }
+
+    // MARK: Switching windows (explicit user actions only)
+
+    /// Asks to move to another window. Nothing changes until one is confirmed.
+    func switchTarget() {
+        guard !isEnded else { return }
+        onSwitchTarget?()
+    }
+
+    /// Keeps this window and closes the picker.
+    func cancelSwitch() {
+        onCancelSwitch?()
+    }
+
+    /// Set by the app while its picker is open for this session.
+    func setChoosingTarget(_ choosing: Bool) {
+        isChoosingTarget = choosing && !isEnded
+        if isChoosingTarget {
+            syncConversation()
+            voice.pushToTalk.cancel(.interrupted)
+        }
+    }
+
+    func dismissHandoffNotice() {
+        handoffNotice = nil
     }
 
     /// Closing `panel` ends the session exactly like Stop.
@@ -197,6 +249,7 @@ final class SessionModel: ObservableObject {
 
     func submitDraft() {
         guard canSubmitDraft else { return }
+        conversation.stop(.typed)
         let text = draft
         voiceNotice = nil
         let controller = controller
@@ -204,20 +257,56 @@ final class SessionModel: ObservableObject {
         draft = ""
     }
 
-    /// Escape or Cancel while listening or finishing. The spoken request is discarded.
+    /// Escape or Cancel while listening or finishing. The spoken request is
+    /// discarded, and hands-free (if on) stops.
     func cancelVoice() {
         voice.pushToTalk.cancel(.user)
     }
 
-    /// Escape without an active voice press: cancels the consent card, an
-    /// approval or running work. With nothing to cancel, Escape is Stop.
+    /// Escape without an active voice press: stops hands-free, and cancels the
+    /// consent card, an approval or running work. With nothing to cancel and
+    /// hands-free off, Escape is Stop.
     func escape() {
+        if conversation.phase.isOn {
+            conversation.stop(.user)
+            controller.escape()
+            return
+        }
         if !controller.escape() { end() }
+    }
+
+    // MARK: Hands-free conversation
+
+    /// Whether the panel offers Start Hands-Free now.
+    var canStartConversation: Bool {
+        !isEnded && !isChoosingTarget && !controller.blocksConversation
+            && command?.status.state == .ready && command?.approval == nil && voice.pushToTalk.capability.isAvailable
+            && !voice.pushToTalk.phase.isActive && !conversation.phase.isOn
+    }
+
+    /// Explicit user action only. Opens the microphone once the session is
+    /// ready for a request; never prompts for permissions.
+    func startConversation() {
+        guard canStartConversation else { return }
+        voiceNotice = nil
+        syncConversation()
+        conversation.start()
+    }
+
+    func stopConversation() {
+        conversation.stop(.user)
+    }
+
+    /// The user edited the typed request: typing takes over from hands-free.
+    func typingTookOver() {
+        conversation.stop(.typed)
     }
 
     /// One outcome per press, delivered only while this session owns voice.
     func receive(_ outcome: VoiceOutcome) {
         guard !isEnded else { return }
+        // A hands-free turn explains its own ending in the hands-free control.
+        let handsFreeTurn = conversation.phase == .listening || conversation.phase == .finishing
         switch outcome {
         case .transcript:
             voiceNotice = nil
@@ -226,7 +315,7 @@ final class SessionModel: ObservableObject {
         case .cancelled(.interrupted):
             voiceNotice = nil
         case .failed(let failure):
-            voiceNotice = VoiceText.failure(failure)
+            voiceNotice = handsFreeTurn ? nil : VoiceText.failure(failure)
         }
         // Bound to the press it belongs to now, before any later press starts.
         let controller = controller
@@ -249,6 +338,14 @@ final class SessionModel: ObservableObject {
             self?.end(reason: reason)
         }
         controller.onCancelAudio = { [weak self] in self?.voice.pushToTalk.cancel(.interrupted) }
+        // Hands-free follows the session: it opens the microphone only when a
+        // request can be taken, and never while an approval waits.
+        controller.objectWillChange
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.scheduleConversationSync() } }
+            .store(in: &subscriptions)
+        command?.objectWillChange
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.scheduleConversationSync() } }
+            .store(in: &subscriptions)
         // `@Published` publishes before the property changes; use the values.
         voice.pushToTalk.$phase
             .sink { [weak self] phase in
@@ -286,6 +383,27 @@ final class SessionModel: ObservableObject {
             .store(in: &subscriptions)
     }
 
+    /// `objectWillChange` fires before the change lands: read it on the next turn of the main actor.
+    private func scheduleConversationSync() {
+        guard !conversationSyncScheduled else { return }
+        conversationSyncScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.conversationSyncScheduled = false
+            self.syncConversation()
+        }
+    }
+
+    private func syncConversation() {
+        // A queued update from a detached window must never change its successor's microphone state.
+        guard !isEnded, let command else { return }
+        if command.status != lastStatus {
+            lastStatus = command.status
+            responseSerial &+= 1
+        }
+        controller.syncConversation(conversation, choosingTarget: isChoosingTarget, responseID: responseSerial)
+    }
+
     private func finish(reason: ScopeEndReason) {
         // Ends the command session: scope, takeover observation, highlight,
         // approvals and remote work.
@@ -298,6 +416,9 @@ final class SessionModel: ObservableObject {
         }
         hideOverlay()
         highlightOverlay.close()
+        isChoosingTarget = false
+        onSwitchTarget = nil
+        onCancelSwitch = nil
         diagnosticsSubscriptions.removeAll()
         subscriptions.removeAll()
         privacySubscriptions.removeAll()
@@ -338,4 +459,10 @@ final class SessionModel: ObservableObject {
 @MainActor
 private final class CaptureActivity: ObservableObject {
     @Published var isCapturing = false
+}
+
+/// A late shortcut can only stop the session that installed the tap.
+@MainActor
+private final class SessionStopSignal {
+    weak var session: SessionModel?
 }

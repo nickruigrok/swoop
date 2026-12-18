@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Testing
 @testable import SwoopKit
@@ -26,7 +27,7 @@ struct AccessibilitySnapshotTests {
         #expect(search.isEnabled && search.isVisible && !search.isSecure)
 
         #expect(snapshot.element(labeled: "Save").count == 2, "duplicates are reported, never deduplicated")
-        #expect(snapshot.element(labeled: "Save").allSatisfy { $0.role == .button && $0.actions == [.focus] })
+        #expect(snapshot.element(labeled: "Save").allSatisfy { $0.role == .button && $0.actions == [.focus, .press] })
 
         let filters = try #require(snapshot.element(labeled: "Filters").first)
         #expect(filters.role == .menuButton)
@@ -535,5 +536,63 @@ extension AccessibilitySnapshotTests {
         #expect(snapshot.incompleteness == .unreadableSubtree)
         #expect(!scene.backend.reads.contains { $0.1 == child })
         _ = button
+    }
+}
+
+extension AccessibilitySnapshotTests {
+    @Test("Press is offered only for an AXButton exposing AXPress, never a pop-up or secure control")
+    func pressOperation() async throws {
+        let scene = AXFixtureScene()
+        let f = AXFixtureScene.windowFrame
+        // A pop-up button without AXShowMenu reads as a button but is never pressable.
+        scene.backend.add("AXPopUpButton", in: scene.toolbar, frame: CGRect(x: f.minX + 450, y: f.minY + 5, width: 60, height: 24),
+                          title: "Sort", settable: ["AXFocused"], actions: ["AXPress"])
+        // A button without AXPress exposes no press.
+        scene.backend.add("AXButton", in: scene.toolbar, frame: CGRect(x: f.minX + 520, y: f.minY + 5, width: 60, height: 24),
+                          title: "Inert", settable: ["AXFocused"], actions: [])
+        let service = try await scene.scopedService()
+        let snapshot = try await service.snapshot(generation: 1, geometry: scene.geometry).get()
+        let sort = try #require(snapshot.element(labeled: "Sort").first)
+        #expect(sort.role == .button)
+        #expect(!sort.actions.contains(.press))
+        let inert = try #require(snapshot.element(labeled: "Inert").first)
+        #expect(inert.role == .button && !inert.actions.contains(.press))
+        #expect(snapshot.element(labeled: "Filters").first?.actions.contains(.press) == false)
+        let save = try #require(snapshot.element(labeled: "Save").first)
+        let facts = try await service.facts(for: save.id, content: .needed(for: .press), geometry: scene.geometry).get()
+        #expect(facts.label == "Save")
+        #expect(facts.actions.contains(.press))
+        #expect(!facts.description.contains("Save"), "labels are redacted from descriptions")
+    }
+
+    @Test("A button whose action list cannot be read is never reported, and the snapshot is never complete")
+    func unreadableActionList() async throws {
+        let scene = AXFixtureScene()
+        let f = AXFixtureScene.windowFrame
+        let tile = scene.backend.add("AXButton", in: scene.window, frame: CGRect(x: f.minX + 450, y: f.minY + 60, width: 100, height: 100),
+                                     description: "Settings")
+        // What AppKit answers for a custom button element that implements no
+        // press: AXUIElementCopyActionNames fails with kAXErrorFailure.
+        #expect(SystemAccessibilityBackend.map(.failure) == .failure(-25200))
+        scene.backend.update(tile) { $0.actionsError = SystemAccessibilityBackend.map(.failure) }
+        let service = try await scene.scopedService()
+        let snapshot = try await service.snapshot(generation: 1, geometry: scene.geometry).get()
+        #expect(snapshot.incompleteness == .unreadableSubtree)
+        #expect(snapshot.element(labeled: "Settings").isEmpty, "never described with guessed actions")
+        #expect(snapshot.element(labeled: "Save").count == 2, "the rest of the window is still reported")
+
+        // An empty but readable action list is no press, not an error.
+        scene.backend.update(tile) { $0.actionsError = nil }
+        let readable = try await service.snapshot(generation: 2, geometry: scene.geometry).get()
+        #expect(readable.isComplete)
+        let settings = try #require(readable.element(labeled: "Settings").first)
+        #expect(settings.role == .button && settings.isEnabled && settings.isVisible)
+        #expect(!settings.actions.contains(.press))
+
+        // A press makes it an actionable button.
+        scene.backend.update(tile) { $0.actions = ["AXPress"] }
+        let pressable = try await service.snapshot(generation: 3, geometry: scene.geometry).get()
+        #expect(pressable.isComplete)
+        #expect(pressable.element(labeled: "Settings").first?.actions.contains(.press) == true)
     }
 }

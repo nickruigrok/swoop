@@ -19,8 +19,37 @@ struct SessionPanelView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Target").font(.caption).foregroundStyle(.secondary)
+                        HStack(alignment: .firstTextBaseline) {
+                            Text("Target").font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Switch Window…") { model.switchTarget() }
+                                .controlSize(.small)
+                                .disabled(model.isChoosingTarget)
+                                .accessibilityHint("Choose another window. This session continues until you confirm one")
+                        }
                         Text(model.target.displayName).font(.headline).lineLimit(2)
+                        if model.isChoosingTarget {
+                            HStack(alignment: .firstTextBaseline) {
+                                Label("Choosing another window. Swoop still works only with this one until you switch.",
+                                      systemImage: "arrow.left.arrow.right")
+                                    .font(.caption)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer()
+                                Button("Keep This Window") { model.cancelSwitch() }
+                                    .controlSize(.small)
+                            }
+                        }
+                        if let handoff = model.handoffNotice {
+                            HStack(alignment: .firstTextBaseline) {
+                                Label(handoff, systemImage: "exclamationmark.triangle")
+                                    .font(.caption)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer()
+                                Button("Dismiss") { model.dismissHandoffNotice() }
+                                    .controlSize(.small)
+                                    .buttonStyle(.borderless)
+                            }
+                        }
                         if let privacy = controller.privacyNotice {
                             Label(privacy, systemImage: "hand.raised")
                                 .font(.caption)
@@ -45,7 +74,8 @@ struct SessionPanelView: View {
                         CommandCardsView(controller: controller, command: command, permissions: model.permissionActions,
                                          refresh: { model.refreshPermissions() })
                         CommandStatusView(controller: controller, command: command)
-                        RemoteSessionView(controller: controller, command: command)
+                        RemoteSessionView(controller: controller, command: command, permissions: model.permissionActions,
+                                          refresh: { model.refreshPermissions() })
                     } else {
                         CommandStatusView.unavailable(controller.engineError)
                     }
@@ -59,7 +89,8 @@ struct SessionPanelView: View {
                 .padding()
             }
             Divider()
-            StopRow(model: model, controller: controller, pushToTalk: model.voice.pushToTalk)
+            StopRow(model: model, controller: controller, pushToTalk: model.voice.pushToTalk,
+                    conversation: model.voice.conversation)
                 .padding()
         }
         .frame(minWidth: 400, minHeight: 520)
@@ -93,13 +124,14 @@ private struct CommandCardsView: View {
 }
 
 /// Stop is always available. Escape cancels the spoken request while voice
-/// is active, then the consent card, approval or running work; with nothing
-/// to cancel, Escape is Stop. Exactly one button owns Escape: both are
-/// decided in one view that observes the command session.
+/// is active, then the consent card, approval or running work, then
+/// hands-free (its Stop Hands-Free button); with nothing to cancel, Escape is
+/// Stop. Exactly one button owns Escape.
 private struct StopRow: View {
     let model: SessionModel
     @ObservedObject var controller: SessionController
     @ObservedObject var pushToTalk: PushToTalkController
+    @ObservedObject var conversation: VoiceConversationController
 
     var body: some View {
         if let command = controller.command {
@@ -123,8 +155,9 @@ private struct StopRow: View {
             Button(role: .destructive) { model.end() } label: {
                 Label("Stop", systemImage: "stop.fill").frame(minWidth: 80)
             }
-            .keyboardShortcut(voiceActive || cancelsWork ? nil : .cancelAction)
+            .keyboardShortcut(voiceActive || cancelsWork || conversation.phase.isOn ? nil : .cancelAction)
             .controlSize(.large)
+            .help("With Input Monitoring active, press Escape twice to stop from another app.")
             .accessibilityHint("Ends the session, stops listening, cancels remote work and releases capture")
         }
     }

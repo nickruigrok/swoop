@@ -111,6 +111,7 @@ fn facts(id: u64, sequence: u64, focused: Option<u64>) -> Facts {
         selection: None,
         scroll: None,
         menu_open: None,
+        label_changed: false,
     }
 }
 
@@ -2323,6 +2324,7 @@ fn model_request_budget_is_enforced() {
         (d.effect, d.reason),
         (Effect::Complete, Reason::BudgetExhausted)
     );
+    assert_ne!(d.flags & flags::STEP_VERIFIED, 0);
     assert_eq!(h.performs, 1);
 }
 
@@ -5141,6 +5143,34 @@ fn focus_search(h: &Harness, sent: &Decision) -> ProposalInput {
 }
 
 #[test]
+fn crowded_windows_keep_relevant_controls_and_exclude_secure_fields() {
+    let mut h = remote_harness(false, false);
+    let query = h.goal("Where is the quarterly revenue report?");
+    let mut snapshot = snapshot_for(&query, Some(SEARCH));
+    snapshot.elements = (100..190)
+        .map(|id| element(id, Role::Other, Actions::NONE, "Decoration"))
+        .collect();
+    snapshot.elements.push(find(SEARCH));
+    snapshot.elements.push(find(LIST));
+    snapshot.elements.push(element(
+        201,
+        Role::Other,
+        Actions::NONE,
+        "Quarterly Revenue",
+    ));
+    let mut secret = find(PASSWORD);
+    secret.label = Some("Report".into());
+    snapshot.elements.push(secret);
+    let d = h.s.submit_elements(snapshot, h.tick(MS)).unwrap();
+    assert_eq!(d.effect, Effect::PreparePayload);
+    let ids = h.s.candidates();
+    assert_eq!(ids.len(), 64);
+    assert_ne!(d.flags & flags::PARTIAL_ELEMENTS, 0);
+    assert_eq!(&ids[..3], &[SEARCH, 201, LIST]);
+    assert!(!ids.contains(&PASSWORD));
+}
+
+#[test]
 fn guide_goals_only_highlight_model_actions() {
     let mut h = remote_harness(false, false);
     let sent = transmit_goal(&mut h, "open the filters", None);
@@ -5534,4 +5564,929 @@ fn randomized_goals_never_dispatch_unapproved_or_stale_work() {
     assert!(model_performs > 100, "{model_performs}");
     assert!(steps > 50, "{steps}");
     assert!(stale > 100, "{stale}");
+}
+
+// ----- Revocation after a model proposal ----------------------------------------------
+
+/// Where a model-proposed `OpenMenu` on Filters is when its authority goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelStep {
+    Facts,
+    Approval,
+    Dispatch,
+    Perform,
+    Verify,
+    Interrupted,
+}
+
+const MODEL_STEPS: [ModelStep; 6] = [
+    ModelStep::Facts,
+    ModelStep::Approval,
+    ModelStep::Dispatch,
+    ModelStep::Perform,
+    ModelStep::Verify,
+    ModelStep::Interrupted,
+];
+
+impl ModelStep {
+    /// Whether the primitive may already have reached the OS.
+    fn may_have_run(self) -> bool {
+        matches!(self, Self::Perform | Self::Verify | Self::Interrupted)
+    }
+}
+
+/// Drives an Act-mode open request to `step` of the model's proposed
+/// `OpenMenu` on Filters. Returns the decision the adapter would continue
+/// from (for `Interrupted`, the `Perform` whose report is outstanding).
+fn model_action_at(h: &mut Harness, step: ModelStep) -> Decision {
+    let sent = transmit(h, "open the filters please");
+    let input = ProposalInput {
+        element_ref: element_ref(h, FILTERS),
+        ..proposal(&sent, kind::OPEN_MENU, field::ELEMENT)
+    };
+    let d = h.s.submit_proposal(&input, "", h.tick(MS)).unwrap();
+    assert_eq!(d.effect, Effect::ReadFacts, "{d:?}");
+    if step == ModelStep::Facts {
+        return d;
+    }
+    let d = h.submit_facts(&d, facts(FILTERS, 11, Some(ROW)));
+    assert_eq!(d.effect, Effect::RequestApproval, "{d:?}");
+    if step == ModelStep::Approval {
+        return d;
+    }
+    let d = h.approve(&d);
+    assert_eq!(d.effect, Effect::PrepareDispatch, "{d:?}");
+    if step == ModelStep::Dispatch {
+        return d;
+    }
+    let perform = h.authorize(&d, facts(FILTERS, 12, Some(ROW)));
+    assert_eq!(perform.effect, Effect::Perform, "{perform:?}");
+    match step {
+        ModelStep::Perform => perform,
+        ModelStep::Verify => {
+            let v = h.dispatched(&perform);
+            assert_eq!(v.effect, Effect::Verify, "{v:?}");
+            v
+        }
+        ModelStep::Interrupted => {
+            let interrupted = h.click_target();
+            assert_eq!(interrupted.state, State::Interrupted);
+            assert_ne!(interrupted.flags & flags::UNCERTAIN_EFFECT, 0);
+            perform
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Continues `step` from `d` as the adapter would and asserts that nothing
+/// is honoured: no approval prompt, approval, dispatch or verification. A
+/// late dispatch report still says the effect may have happened, and
+/// releases new work.
+fn assert_model_step_dead(h: &mut Harness, step: ModelStep, d: &Decision) {
+    let now = h.tick(MS);
+    let r = match step {
+        ModelStep::Facts => h.s.submit_facts(
+            d.request_id,
+            d.generation,
+            facts(FILTERS, 11, Some(ROW)),
+            now,
+        ),
+        ModelStep::Approval => h.s.approve(d.approval_id, 0, now),
+        ModelStep::Dispatch => h.s.authorize_dispatch(
+            d.action_id,
+            d.generation,
+            facts(FILTERS, 12, Some(ROW)),
+            now,
+        ),
+        ModelStep::Perform | ModelStep::Interrupted => {
+            h.s.report_dispatch(d.action_id, DispatchOutcome::Submitted, now)
+        }
+        ModelStep::Verify => h.s.submit_evidence(
+            d.action_id,
+            d.generation,
+            &Facts {
+                menu_open: Some(true),
+                ..facts(FILTERS, 13, Some(ROW))
+            },
+            now,
+        ),
+    }
+    .unwrap();
+    let r = h.track(r);
+    assert_eq!(
+        (r.effect, r.reason),
+        (Effect::None, Reason::StaleResultIgnored),
+        "{step:?}: {r:?}"
+    );
+    if matches!(step, ModelStep::Perform | ModelStep::Interrupted) {
+        assert_ne!(r.flags & flags::UNCERTAIN_EFFECT, 0, "{step:?}");
+    }
+    assert_eq!(h.performs, u32::from(step.may_have_run()), "{step:?}");
+    // Nothing is left outstanding: a local request starts normally.
+    assert_eq!(h.request("focus search").effect, Effect::QueryElements);
+}
+
+type Revoke = fn(&mut Harness) -> Decision;
+
+/// Every way the authority behind model work is withdrawn, with the decision
+/// it must produce while such work is pending.
+fn revocations() -> Vec<(&'static str, Revoke, Effect, Reason, Option<Capability>)> {
+    fn consent(h: &mut Harness, consent: Consent) -> Decision {
+        let now = h.tick(MS);
+        h.s.set_consent(CONNECTION, MODEL, consent, now).unwrap()
+    }
+    vec![
+        (
+            "text consent revoked",
+            |h| consent(h, Consent::default()),
+            Effect::Explain,
+            Reason::ConsentChanged,
+            None,
+        ),
+        (
+            "image consent revoked",
+            |h| {
+                consent(
+                    h,
+                    Consent {
+                        text: true,
+                        images: false,
+                    },
+                )
+            },
+            Effect::Explain,
+            Reason::ConsentChanged,
+            None,
+        ),
+        (
+            "provider unavailable",
+            |h| {
+                let now = h.tick(MS);
+                let lost = RemoteSelection {
+                    available: false,
+                    ..remote(true)
+                };
+                h.s.set_remote(lost, now).unwrap()
+            },
+            Effect::Explain,
+            Reason::RemoteUnavailable,
+            None,
+        ),
+        (
+            "credentials lost",
+            |h| {
+                let now = h.tick(MS);
+                let caps = caps_all().with(Capability::CredentialStorage, CapabilityStatus::Denied);
+                h.s.set_capabilities(caps, now).unwrap()
+            },
+            Effect::Explain,
+            Reason::RemoteUnavailable,
+            Some(Capability::CredentialStorage),
+        ),
+        (
+            "model switched",
+            |h| {
+                let now = h.tick(MS);
+                let other = RemoteSelection {
+                    model_id: MODEL + 1,
+                    ..remote(true)
+                };
+                h.s.set_remote(other, now).unwrap()
+            },
+            Effect::None,
+            Reason::ProviderChanged,
+            None,
+        ),
+    ]
+}
+
+#[test]
+fn revocation_cancels_model_work_at_every_step_after_the_proposal() {
+    for (name, revoke, effect, reason, capability) in revocations() {
+        for step in MODEL_STEPS {
+            let mut h = remote_harness(true, true);
+            let d = model_action_at(&mut h, step);
+            let before = h.s.generation();
+            let r = revoke(&mut h);
+            let context = format!("{name} at {step:?}: {r:?}");
+            assert_eq!((r.effect, r.reason), (effect, reason), "{context}");
+            assert_eq!(r.capability, capability, "{context}");
+            assert_eq!(r.state, State::Ready, "{context}");
+            assert!(r.generation > before, "{context}");
+            assert_eq!(r.generation, h.s.generation(), "{context}");
+            assert_ne!(r.cleanup & cleanup::DISCARD_APPROVAL, 0, "{context}");
+            // Uncertainty survives the cancellation: only a primitive that
+            // may have reached the OS unverified is flagged.
+            assert_eq!(
+                r.flags & flags::UNCERTAIN_EFFECT != 0,
+                step.may_have_run(),
+                "{context}"
+            );
+            assert!(
+                matches!(h.s.resume(h.tick(MS)), Err(CommandError::InvalidState(_))),
+                "{context}: nothing is left to resume"
+            );
+            assert_model_step_dead(&mut h, step, &d);
+        }
+    }
+}
+
+#[test]
+fn revocation_preserves_local_only_tasks() {
+    for (name, revoke, ..) in revocations() {
+        // A recognized insertion awaiting its approval goes on.
+        let mut h = remote_harness(true, true);
+        let d = h.ask("type Hello", Some(SEARCH));
+        let caret = TextRange {
+            start: 0,
+            length: 0,
+        };
+        let approval = h.submit_facts(&d, field_facts(11, "", caret));
+        assert_eq!(approval.effect, Effect::RequestApproval);
+        let outcome = revoke(&mut h);
+        assert_ne!(outcome.effect, Effect::Explain, "{name}: {outcome:?}");
+        assert_eq!(outcome.flags & flags::UNCERTAIN_EFFECT, 0, "{name}");
+        if outcome.reason == Reason::ProviderChanged {
+            // A provider switch ends every task, as documented.
+            assert_eq!(h.s.state(), State::Ready, "{name}");
+            continue;
+        }
+        assert_eq!(h.s.state(), State::AwaitingApproval, "{name}");
+        let d = h.approve(&approval);
+        let perform = h.authorize(&d, field_facts(12, "", caret));
+        assert_eq!(perform.effect, Effect::Perform, "{name}: {perform:?}");
+        assert_eq!(perform.flags & flags::MODEL_PROPOSED, 0);
+
+        // A resumable local interruption stays resumable.
+        let mut h = remote_harness(true, true);
+        let d = h.ask("focus search", None);
+        assert_eq!(d.effect, Effect::PrepareDispatch);
+        let interrupted = h.click_target();
+        assert_ne!(interrupted.flags & flags::RESUMABLE, 0);
+        let outcome = revoke(&mut h);
+        if outcome.reason == Reason::ProviderChanged {
+            continue;
+        }
+        assert_eq!(h.s.state(), State::Interrupted, "{name}: {outcome:?}");
+        let d = h.s.resume(h.tick(MS)).unwrap();
+        assert_eq!(
+            (d.effect, d.reason),
+            (Effect::QueryElements, Reason::Resumed),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn image_support_downgrade_cancels_only_image_derived_model_actions() {
+    // A proposal made from an image loses image support before approval.
+    let mut h = remote_harness(true, true);
+    let d = h.request("open the filters please");
+    let mut partial = snapshot_for(&d, Some(ROW));
+    partial.complete = false;
+    let d = h.s.submit_elements(partial, h.tick(MS)).unwrap();
+    assert_eq!(
+        (d.effect, d.flags & flags::INCLUDE_IMAGE),
+        (Effect::PreparePayload, flags::INCLUDE_IMAGE)
+    );
+    let approval =
+        h.s.payload_ready(d.request_id, d.generation, 5, Some(IMAGE), h.tick(MS))
+            .unwrap();
+    let sent = h.s.approve(approval.approval_id, 5, h.tick(MS)).unwrap();
+    assert_eq!(
+        (sent.effect, sent.flags & flags::INCLUDE_IMAGE),
+        (Effect::Transmit, flags::INCLUDE_IMAGE)
+    );
+    let input = ProposalInput {
+        element_ref: element_ref(&h, FILTERS),
+        ..proposal(&sent, kind::OPEN_MENU, field::ELEMENT)
+    };
+    let d = h.s.submit_proposal(&input, "", h.tick(MS)).unwrap();
+    let approval = h.submit_facts(&d, facts(FILTERS, 11, Some(ROW)));
+    assert_eq!(approval.effect, Effect::RequestApproval);
+    let outcome = h.s.set_remote(remote(false), h.tick(MS)).unwrap();
+    assert_eq!(
+        (outcome.effect, outcome.reason, outcome.state),
+        (Effect::Explain, Reason::ProviderChanged, State::Ready)
+    );
+    assert!(h.s.consent().text && !h.s.consent().images);
+    assert_model_step_dead(&mut h, ModelStep::Approval, &approval);
+
+    // The same downgrade leaves a text-only model action alone.
+    let mut h = remote_harness(true, true);
+    let d = model_action_at(&mut h, ModelStep::Dispatch);
+    let outcome = h.s.set_remote(remote(false), h.tick(MS)).unwrap();
+    assert_eq!(
+        (outcome.effect, outcome.reason),
+        (Effect::None, Reason::None)
+    );
+    let perform = h.authorize(&d, facts(FILTERS, 12, Some(ROW)));
+    assert_eq!(perform.effect, Effect::Perform);
+    assert_ne!(perform.flags & flags::MODEL_PROPOSED, 0);
+}
+
+#[test]
+fn regranted_consent_never_revives_a_cancelled_model_action() {
+    let mut h = remote_harness(true, false);
+    let approval = model_action_at(&mut h, ModelStep::Approval);
+    let r =
+        h.s.set_consent(CONNECTION, MODEL, Consent::default(), h.tick(MS))
+            .unwrap();
+    assert_eq!(r.reason, Reason::ConsentChanged);
+    let r =
+        h.s.set_consent(
+            CONNECTION,
+            MODEL,
+            Consent {
+                text: true,
+                images: false,
+            },
+            h.tick(MS),
+        )
+        .unwrap();
+    assert_eq!((r.effect, r.reason), (Effect::None, Reason::ConsentChanged));
+    assert_model_step_dead(&mut h, ModelStep::Approval, &approval);
+}
+
+// ----- Window images for goals ----------------------------------------------------------
+
+const GOAL_IMAGE: swoop_core::commands::ImageInfo = swoop_core::commands::ImageInfo {
+    width: 1600,
+    height: 1000,
+    geometry_revision: 1,
+};
+
+/// Answers an image payload request with `GOAL_IMAGE`, approves exactly those
+/// bytes and expects the image `Transmit`.
+fn send_with_image(h: &mut Harness, d: &Decision, digest: u64) -> Decision {
+    assert_eq!(
+        (d.effect, d.flags & flags::INCLUDE_IMAGE),
+        (Effect::PreparePayload, flags::INCLUDE_IMAGE),
+        "{d:?}"
+    );
+    let a =
+        h.s.payload_ready(
+            d.request_id,
+            d.generation,
+            digest,
+            Some(GOAL_IMAGE),
+            h.tick(MS),
+        )
+        .unwrap();
+    assert_eq!(
+        (a.effect, a.flags),
+        (
+            Effect::RequestApproval,
+            flags::APPROVAL_PAYLOAD | flags::INCLUDE_IMAGE
+        ),
+        "every image stops for its own approval"
+    );
+    let t = h.s.approve(a.approval_id, digest, h.tick(MS)).unwrap();
+    assert_eq!(
+        (t.effect, t.flags & flags::INCLUDE_IMAGE),
+        (Effect::Transmit, flags::INCLUDE_IMAGE),
+        "{t:?}"
+    );
+    t
+}
+
+#[test]
+fn revoking_capture_cancels_an_image_derived_approval() {
+    let mut h = remote_harness(true, true);
+    let query = h.goal("focus the query box");
+    let payload = h.observe(&query, 10, Some(ROW), &[]);
+    let sent = send_with_image(&mut h, &payload, 42);
+    let read =
+        h.s.submit_proposal(&focus_search(&h, &sent), "", h.tick(MS))
+            .unwrap();
+    let approval = h.submit_facts(&read, facts(SEARCH, 11, Some(ROW)));
+    assert_eq!(approval.effect, Effect::RequestApproval);
+    let caps = caps_all().with(Capability::VisualCapture, CapabilityStatus::Denied);
+    let end = h.s.set_capabilities(caps, h.tick(MS)).unwrap();
+    assert_eq!(
+        (end.effect, end.reason),
+        (Effect::Ended, Reason::CaptureRevoked)
+    );
+    assert_eq!(h.performs, 0);
+}
+
+#[test]
+fn goals_ask_for_a_fresh_image_on_every_step_with_the_image_opt_in() {
+    let goal = "search my invoices for INV-0042";
+    let mut h = remote_harness(true, true);
+    let query = h.goal(goal);
+    // A complete snapshot: an ordinary open request would stay text-only.
+    let d = h.observe(&query, 10, Some(ROW), &[]);
+    let t = send_with_image(&mut h, &d, 0xabc);
+    let read =
+        h.s.submit_proposal(&focus_search(&h, &t), "", h.tick(MS))
+            .unwrap();
+    assert_eq!(read.effect, Effect::ReadFacts);
+    let verify = approved_step(
+        &mut h,
+        &read,
+        facts(SEARCH, 11, Some(ROW)),
+        facts(SEARCH, 12, Some(ROW)),
+    );
+    let d = h.evidence(&verify, &facts(SEARCH, 13, Some(SEARCH)));
+    assert_eq!(
+        (d.effect, d.reason),
+        (Effect::QueryElements, Reason::StepVerified)
+    );
+    // Re-planning asks for a new image of the window as it is now.
+    let d = h.observe(&d, 20, Some(SEARCH), &[]);
+    assert_eq!(
+        d.flags & flags::INCLUDE_IMAGE,
+        flags::INCLUDE_IMAGE,
+        "{d:?}"
+    );
+    // No image this time (withheld for privacy): the earlier image is never
+    // reused, so the payload is text-only and a region cannot be grounded.
+    let t2 =
+        h.s.payload_ready(d.request_id, d.generation, 0xdef, None, h.tick(MS))
+            .unwrap();
+    assert_eq!(
+        (t2.effect, t2.flags & flags::INCLUDE_IMAGE),
+        (Effect::Transmit, 0)
+    );
+    let rect = ProposalInput {
+        rect: Rect::new(0.5, 0.5, 0.1, 0.1),
+        ..proposal(&t2, kind::HIGHLIGHT, field::RECT)
+    };
+    let d = h.s.submit_proposal(&rect, "", h.tick(MS)).unwrap();
+    assert_eq!(d.reason, Reason::ProposalRejected);
+    assert_eq!(h.performs, 1, "only the approved focus");
+}
+
+#[test]
+fn goal_images_need_image_consent_capture_and_a_goal() {
+    // Text-only consent: no image is requested and none is accepted.
+    let mut h = remote_harness(false, false);
+    let query = h.goal("find the gear icon");
+    let d = h.observe(&query, 10, None, &[]);
+    assert_eq!(
+        (d.effect, d.flags & flags::INCLUDE_IMAGE),
+        (Effect::PreparePayload, 0)
+    );
+    assert!(matches!(
+        h.s.payload_ready(d.request_id, d.generation, 1, Some(GOAL_IMAGE), h.tick(MS)),
+        Err(CommandError::InvalidArgument(_))
+    ));
+
+    // Image consent covers goals only: an ordinary open request planned from
+    // a complete snapshot stays text-only (`transmit` checks the flag).
+    let mut h = remote_harness(false, true);
+    transmit(&mut h, "open the second tab");
+
+    // Without visual capture the goal stays text-only too.
+    let mut h = remote_harness(false, true);
+    let caps = caps_all().with(
+        Capability::VisualCapture,
+        CapabilityStatus::PermissionRequired,
+    );
+    h.s.set_capabilities(caps, h.tick(MS)).unwrap();
+    let query = h.goal("find the gear icon");
+    let d = h.observe(&query, 10, None, &[]);
+    assert_eq!(
+        (d.effect, d.flags & flags::INCLUDE_IMAGE),
+        (Effect::PreparePayload, 0)
+    );
+}
+
+#[test]
+fn goal_image_regions_are_guidance_only_in_guide_and_act() {
+    for act in [false, true] {
+        let mut h = remote_harness(act, true);
+        let query = h.goal("show me the unlabeled gear in the toolbar");
+        let d = h.observe(&query, 10, None, &[SETTINGS]);
+        let t = send_with_image(&mut h, &d, 0xabc);
+        let rect = ProposalInput {
+            rect: Rect::new(0.9, 0.0, 0.1, 0.05),
+            ..proposal(&t, kind::HIGHLIGHT, field::RECT)
+        };
+        let d = h.s.submit_proposal(&rect, "The gear", h.tick(MS)).unwrap();
+        assert_eq!(
+            (d.effect, d.reason, d.state, d.action),
+            (
+                Effect::Highlight,
+                Reason::VisualGuidance,
+                State::Ready,
+                None
+            ),
+            "act={act}"
+        );
+        assert_eq!(d.bounds, Some(Rect::new(1440.0, 0.0, 160.0, 50.0)));
+        assert_eq!(
+            d.flags & (flags::IMAGE_PIXELS | flags::MODEL_PROPOSED),
+            flags::IMAGE_PIXELS | flags::MODEL_PROPOSED
+        );
+        assert_eq!(d.geometry_revision, 1);
+        assert_eq!(h.performs, 0, "coordinates never become input");
+    }
+}
+
+#[test]
+fn goal_images_follow_geometry_and_consent_changes() {
+    // An image of another geometry revision is refused before approval.
+    let mut h = remote_harness(false, true);
+    let query = h.goal("find the gear icon");
+    let d = h.observe(&query, 10, None, &[]);
+    let moved = swoop_core::commands::ImageInfo {
+        geometry_revision: 2,
+        ..GOAL_IMAGE
+    };
+    let d =
+        h.s.payload_ready(d.request_id, d.generation, 1, Some(moved), h.tick(MS))
+            .unwrap();
+    assert_eq!(
+        (d.effect, d.reason),
+        (Effect::Explain, Reason::TargetChanged)
+    );
+
+    // Image consent withdrawn while the image waits for approval: nothing is sent.
+    let query = h.goal("find the gear icon");
+    let d = h.observe(&query, 20, None, &[]);
+    let a =
+        h.s.payload_ready(d.request_id, d.generation, 1, Some(GOAL_IMAGE), h.tick(MS))
+            .unwrap();
+    assert_eq!(a.effect, Effect::RequestApproval);
+    let c =
+        h.s.set_consent(
+            CONNECTION,
+            MODEL,
+            Consent {
+                text: true,
+                images: false,
+            },
+            h.tick(MS),
+        )
+        .unwrap();
+    assert_ne!(c.effect, Effect::Transmit);
+    let late = h.s.approve(a.approval_id, 1, h.tick(MS)).unwrap();
+    assert_ne!(late.effect, Effect::Transmit, "{late:?}");
+    // The next goal is text-only again.
+    let query = h.goal("find the gear icon");
+    let d = h.observe(&query, 30, None, &[]);
+    assert_eq!(d.flags & flags::INCLUDE_IMAGE, 0);
+}
+
+// ----- Model-proposed press ---------------------------------------------------------------
+
+/// The fixture with the Settings button exposing its press operation.
+fn pressable_snapshot(d: &Decision, focused: Option<u64>) -> Snapshot {
+    let mut snapshot = snapshot_for(d, focused);
+    for e in &mut snapshot.elements {
+        if e.id == SETTINGS {
+            e.actions = Actions::FOCUS.union(Actions::PRESS);
+        }
+    }
+    snapshot
+}
+
+fn press_facts(sequence: u64) -> Facts {
+    Facts {
+        actions: Actions::FOCUS.union(Actions::PRESS),
+        ..facts(SETTINGS, sequence, Some(ROW))
+    }
+}
+
+/// Drives an open request whose window has a pressable Settings button to
+/// `Transmit`, with `edit` applied to the snapshot first.
+fn transmit_pressable(h: &mut Harness, text: &str, edit: impl FnOnce(&mut Snapshot)) -> Decision {
+    let d = h.request(text);
+    assert_eq!(d.effect, Effect::QueryElements, "{d:?}");
+    let mut snapshot = pressable_snapshot(&d, Some(ROW));
+    edit(&mut snapshot);
+    let d = h.s.submit_elements(snapshot, h.tick(MS)).unwrap();
+    assert_eq!(d.effect, Effect::PreparePayload, "{d:?}");
+    h.s.payload_ready(d.request_id, d.generation, 0xfeed, None, h.tick(MS))
+        .unwrap()
+}
+
+fn press_proposal(h: &Harness, t: &Decision, id: u64) -> ProposalInput {
+    ProposalInput {
+        element_ref: element_ref(h, id),
+        ..proposal(t, kind::PRESS, field::ELEMENT)
+    }
+}
+
+/// Proposal, facts, approval and fresh dispatch facts: returns the decision
+/// `authorize_dispatch` gave for `dispatch_facts`.
+fn press_to_dispatch(h: &mut Harness, dispatch_facts: Facts) -> Decision {
+    let t = transmit_pressable(h, "open the settings", |_| {});
+    let p = press_proposal(h, &t, SETTINGS);
+    let d =
+        h.s.submit_proposal(&p, "Pressing Settings", h.tick(MS))
+            .unwrap();
+    assert_eq!(
+        (d.effect, d.action, d.element_id),
+        (
+            Effect::ReadFacts,
+            Some(swoop_core::commands::ActionKind::Press),
+            SETTINGS
+        )
+    );
+    assert_ne!(d.flags & flags::MODEL_PROPOSED, 0);
+    let approval = h.submit_facts(&d, press_facts(11));
+    assert_eq!(
+        (approval.effect, approval.reason, approval.action),
+        (
+            Effect::RequestApproval,
+            Reason::ApprovalRequired,
+            Some(swoop_core::commands::ActionKind::Press)
+        )
+    );
+    assert_eq!(approval.bounds, Some(find(SETTINGS).bounds));
+    let d = h.approve(&approval);
+    assert_eq!(d.effect, Effect::PrepareDispatch, "{d:?}");
+    h.authorize(&d, dispatch_facts)
+}
+
+#[test]
+fn model_press_is_approved_dispatched_once_and_stops_uncertain() {
+    let mut h = remote_harness(true, false);
+    let perform = press_to_dispatch(&mut h, press_facts(12));
+    assert_eq!(
+        (perform.effect, perform.action, perform.element_id),
+        (
+            Effect::Perform,
+            Some(swoop_core::commands::ActionKind::Press),
+            SETTINGS
+        )
+    );
+    assert_ne!(perform.flags & flags::MODEL_PROPOSED, 0);
+    let d = h.dispatched(&perform);
+    // No observable postcondition: no VERIFY, no next goal step, uncertain.
+    assert_eq!(
+        (d.effect, d.reason, d.state),
+        (Effect::Complete, Reason::Unverified, State::Ready)
+    );
+    assert_ne!(d.flags & flags::UNCERTAIN_EFFECT, 0);
+    assert_ne!(d.cleanup & cleanup::HIDE_HIGHLIGHT, 0);
+    // Late evidence or a repeated report can never act or replay.
+    let late = h.evidence(&perform, &press_facts(13));
+    assert_eq!(late.reason, Reason::StaleResultIgnored);
+    let again =
+        h.s.report_dispatch(perform.action_id, DispatchOutcome::Submitted, h.tick(MS))
+            .unwrap();
+    assert_eq!(again.reason, Reason::StaleResultIgnored);
+    assert_eq!(again.flags & flags::UNCERTAIN_EFFECT, 0);
+    assert_eq!(h.performs, 1);
+}
+
+#[test]
+fn press_not_performed_explains_without_uncertainty() {
+    let mut h = remote_harness(true, false);
+    let perform = press_to_dispatch(&mut h, press_facts(12));
+    let d =
+        h.s.report_dispatch(perform.action_id, DispatchOutcome::NotPerformed, h.tick(MS))
+            .unwrap();
+    assert_eq!(
+        (d.effect, d.reason),
+        (Effect::Explain, Reason::NativeFailed)
+    );
+    assert_eq!(d.flags & flags::UNCERTAIN_EFFECT, 0);
+}
+
+#[test]
+fn press_refuses_a_changed_target_at_dispatch() {
+    let changed: Vec<(&str, Facts, Reason)> = vec![
+        (
+            "relabeled",
+            Facts {
+                label_changed: true,
+                ..press_facts(12)
+            },
+            Reason::TargetChanged,
+        ),
+        (
+            "press operation gone",
+            Facts {
+                actions: Actions::FOCUS,
+                ..press_facts(12)
+            },
+            Reason::ActionUnsupported,
+        ),
+        (
+            "disabled",
+            Facts {
+                enabled: false,
+                ..press_facts(12)
+            },
+            Reason::TargetUnavailable,
+        ),
+        (
+            "covered by a sheet",
+            Facts {
+                blocked: true,
+                ..press_facts(12)
+            },
+            Reason::BlockedByDialog,
+        ),
+        (
+            "focus moved",
+            Facts {
+                focused_element_id: Some(SEARCH),
+                ..press_facts(12)
+            },
+            Reason::FocusChanged,
+        ),
+        // The dispatch re-read must be newer than the approval's.
+        (
+            "approval facts replayed",
+            press_facts(11),
+            Reason::TargetChanged,
+        ),
+    ];
+    for (name, f, reason) in changed {
+        let mut h = remote_harness(true, false);
+        let d = press_to_dispatch(&mut h, f);
+        assert_eq!((d.effect, d.reason), (Effect::Explain, reason), "{name}");
+        assert_eq!(h.performs, 0, "{name}");
+    }
+    // Moved: re-resolve from a fresh observation, never the approved plan.
+    let mut h = remote_harness(true, false);
+    let d = press_to_dispatch(
+        &mut h,
+        Facts {
+            bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
+            ..press_facts(12)
+        },
+    );
+    assert_eq!(
+        (d.effect, d.reason),
+        (Effect::QueryElements, Reason::TargetChanged)
+    );
+    assert_eq!(h.performs, 0);
+}
+
+#[test]
+fn press_relabeled_before_approval_is_never_shown() {
+    let mut h = remote_harness(true, false);
+    let t = transmit_pressable(&mut h, "open the settings", |_| {});
+    let p = press_proposal(&h, &t, SETTINGS);
+    let d = h.s.submit_proposal(&p, "", h.tick(MS)).unwrap();
+    let d = h.submit_facts(
+        &d,
+        Facts {
+            label_changed: true,
+            ..press_facts(11)
+        },
+    );
+    assert_eq!(
+        (d.effect, d.reason),
+        (Effect::Explain, Reason::TargetChanged)
+    );
+    assert_eq!(h.performs, 0);
+}
+
+#[test]
+fn press_in_guide_only_highlights() {
+    let mut h = remote_harness(false, false);
+    let t = transmit_pressable(&mut h, "where are the settings", |_| {});
+    let p = press_proposal(&h, &t, SETTINGS);
+    let d = h.s.submit_proposal(&p, "", h.tick(MS)).unwrap();
+    assert_eq!(
+        (d.effect, d.reason, d.element_id),
+        (Effect::Highlight, Reason::GuideOnly, SETTINGS)
+    );
+    assert_ne!(d.flags & flags::MODEL_PROPOSED, 0);
+    assert_eq!(d.bounds, Some(find(SETTINGS).bounds));
+    assert_eq!(h.performs, 0);
+}
+
+#[test]
+fn press_rejection_and_approval_expiry_never_dispatch() {
+    let mut h = remote_harness(true, false);
+    let t = transmit_pressable(&mut h, "open the settings", |_| {});
+    let p = press_proposal(&h, &t, SETTINGS);
+    let d = h.s.submit_proposal(&p, "", h.tick(MS)).unwrap();
+    let approval = h.submit_facts(&d, press_facts(11));
+    let d = h.s.reject(approval.approval_id, h.tick(MS)).unwrap();
+    assert_eq!(d.reason, Reason::ApprovalRejected);
+    // A stale approval cannot be used afterwards.
+    let d = h.s.approve(approval.approval_id, 0, h.tick(MS)).unwrap();
+    assert_eq!(d.reason, Reason::StaleResultIgnored);
+
+    let mut h = remote_harness(true, false);
+    let t = transmit_pressable(&mut h, "open the settings", |_| {});
+    let p = press_proposal(&h, &t, SETTINGS);
+    let d = h.s.submit_proposal(&p, "", h.tick(MS)).unwrap();
+    let approval = h.submit_facts(&d, press_facts(11));
+    let deadline = approval.deadline_ns.unwrap();
+    let d = h.s.poll(deadline).unwrap();
+    assert_eq!(d.reason, Reason::ApprovalExpired);
+    assert_eq!(h.performs, 0);
+}
+
+#[test]
+fn press_proposals_outside_policy_are_rejected() {
+    type Edit = fn(&mut Snapshot);
+    let cases: Vec<(&str, u64, Edit)> = vec![
+        ("plain button without press", SAVE_A, |_| {}),
+        ("menu button claiming press", FILTERS, |s| {
+            for e in &mut s.elements {
+                if e.id == FILTERS {
+                    e.actions = e.actions.union(Actions::PRESS);
+                }
+            }
+        }),
+        ("unlabeled button", SETTINGS, |s| {
+            for e in &mut s.elements {
+                if e.id == SETTINGS {
+                    e.label = None;
+                }
+            }
+        }),
+        ("blank label", SETTINGS, |s| {
+            for e in &mut s.elements {
+                if e.id == SETTINGS {
+                    e.label = Some("   ".to_owned());
+                }
+            }
+        }),
+        ("search field", SEARCH, |_| {}),
+    ];
+    for (name, id, edit) in cases {
+        let mut h = remote_harness(true, false);
+        let t = transmit_pressable(&mut h, "open the settings", edit);
+        let p = press_proposal(&h, &t, id);
+        let d = h.s.submit_proposal(&p, "", h.tick(MS)).unwrap();
+        assert_eq!(
+            (d.effect, d.reason),
+            (Effect::Explain, Reason::ProposalRejected),
+            "{name}"
+        );
+        assert_eq!(h.performs, 0, "{name}");
+    }
+    // Field combinations: a press names exactly one element.
+    let mut h = remote_harness(true, false);
+    let t = transmit_pressable(&mut h, "open the settings", |_| {});
+    let p = ProposalInput {
+        direction: 2,
+        ..proposal(&t, kind::PRESS, field::ELEMENT | field::DIRECTION)
+    };
+    let p = ProposalInput {
+        element_ref: element_ref(&h, SETTINGS),
+        ..p
+    };
+    let d = h.s.submit_proposal(&p, "", h.tick(MS)).unwrap();
+    assert_eq!(d.reason, Reason::ProposalRejected);
+    let mut h = remote_harness(true, false);
+    let t = transmit_pressable(&mut h, "open the settings", |_| {});
+    let d =
+        h.s.submit_proposal(&proposal(&t, kind::PRESS, 0), "", h.tick(MS))
+            .unwrap();
+    assert_eq!(d.reason, Reason::ProposalRejected);
+}
+
+#[test]
+fn local_click_never_presses_a_button() {
+    let mut h = Harness::act();
+    let d = h.request("click Settings");
+    let snapshot = pressable_snapshot(&d, None);
+    let d = h.s.submit_elements(snapshot, h.tick(MS)).unwrap();
+    assert_eq!(
+        (d.effect, d.reason, d.element_id),
+        (Effect::Highlight, Reason::ActionUnsupported, SETTINGS)
+    );
+    assert_eq!(h.performs, 0, "only an approved model proposal presses");
+}
+
+#[test]
+fn takeover_during_a_press_is_uncertain_and_never_resumable() {
+    let mut h = remote_harness(true, false);
+    let perform = press_to_dispatch(&mut h, press_facts(12));
+    assert_eq!(perform.effect, Effect::Perform);
+    let d = h.click_target();
+    assert_eq!(d.effect, Effect::Interrupted);
+    assert_ne!(d.flags & flags::UNCERTAIN_EFFECT, 0);
+    assert_eq!(d.flags & flags::RESUMABLE, 0);
+    let d =
+        h.s.report_dispatch(perform.action_id, DispatchOutcome::Submitted, h.tick(MS))
+            .unwrap();
+    assert_ne!(d.flags & flags::UNCERTAIN_EFFECT, 0);
+    assert_eq!(d.flags & flags::RESUMABLE, 0);
+    assert_eq!(h.performs, 1);
+}
+
+#[test]
+fn press_policy_is_shared_and_always_approved() {
+    use swoop_core::commands::{ActionKind, Source, policy};
+    assert!(policy::requires_approval(ActionKind::Press, Source::Model));
+    assert!(policy::requires_approval(ActionKind::Press, Source::Local));
+    assert!(!ActionKind::Press.has_observable_effect());
+    assert!(ActionKind::Press.supported_by(Role::Button, Actions::PRESS));
+    for role in [
+        Role::MenuButton,
+        Role::Other,
+        Role::TextField,
+        Role::ScrollArea,
+    ] {
+        assert!(
+            !ActionKind::Press.supported_by(role, Actions::PRESS),
+            "{role:?}"
+        );
+    }
+    assert!(!ActionKind::Press.supported_by(Role::Button, Actions::FOCUS));
 }

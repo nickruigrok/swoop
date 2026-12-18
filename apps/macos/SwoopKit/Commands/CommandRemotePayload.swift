@@ -23,8 +23,12 @@ struct CommandRemotePayload: Sendable {
     var allowsUnquotedText: Bool { draft.allowsInstructionText }
     let draft: ProviderRequestDraft
 
+    /// `focus` is the snapshot's focused element: only that field
+    /// may be offered `confirmField`.
     init(request: String, candidates: [UInt64], elements: [UInt64: AccessibilityElement], image: ApprovedImage?,
-         priorOutcomes: [String] = [], allowsUnquotedText: Bool = false) {
+         priorOutcomes: [String] = [], allowsUnquotedText: Bool = false,
+         mode: CommandMode? = nil, focus: AccessibilityFocus = .unknown, partialElements: Bool = false,
+         previousExchange: PreviousExchange? = nil) {
         var described: [ProposalElement] = []
         var references: [String: UInt32] = [:]
         for (index, id) in candidates.prefix(ProviderRequestLimits.elementCount).enumerated() {
@@ -34,11 +38,21 @@ struct CommandRemotePayload: Sendable {
             // A secure (password) field is never described beyond its role:
             // no label, and nothing but a highlight may be proposed for it.
             let secure = element?.isSecure == true
-            let label = secure ? nil : element?.label.flatMap { label in
-                label.count <= ProviderRequestLimits.elementLabelCharacters ? label : nil
+            let label = element.flatMap(Self.describedLabel)
+            var actions = secure ? [.highlight] : element.map { Self.offeredActions($0, focused: focus == .element(id)) } ?? [.highlight]
+            let focused = focus == .element(id)
+            if mode != nil {
+                if focused { actions.remove(.focus) } else { actions.remove(.insertUserText) }
             }
-            described.append(ProposalElement(id: providerID, role: Self.roleName(element?.role), label: label,
-                                             actions: secure ? [.highlight] : element.map(Self.offeredActions) ?? [.highlight]))
+            var item = ProposalElement(id: providerID, role: Self.roleName(element?.role), label: label, actions: actions)
+            if mode != nil, let element, !secure {
+                if focus != .unknown { item.focused = focused }
+                let rect = element.bounds
+                if rect.minX.isFinite, rect.minY.isFinite, rect.width.isFinite, rect.height.isFinite, !rect.isEmpty {
+                    item.windowBounds = rect
+                }
+            }
+            described.append(item)
         }
         var texts: [UserTextReference] = []
         var ranges: [String: Range<UInt32>] = [:]
@@ -56,8 +70,12 @@ struct CommandRemotePayload: Sendable {
         }
         elementReferences = references
         textRanges = ranges
-        draft = ProviderRequestDraft(instruction: request, elements: described, userTexts: texts, priorOutcomes: priorOutcomes,
+        var draft = ProviderRequestDraft(instruction: request, elements: described, userTexts: texts, priorOutcomes: priorOutcomes,
                                      image: image, allowsInstructionText: allowsUnquotedText)
+        draft.mode = mode
+        draft.partialElements = partialElements
+        draft.previousExchange = previousExchange
+        self.draft = draft
     }
 
     /// The engine digest of a payload: the first 64 bits of its SHA-256 (never zero).
@@ -96,6 +114,10 @@ struct CommandRemotePayload: Sendable {
             var p = make(.openMenu)
             p.elementReference = element(id)
             return p
+        case .press(let id):
+            var p = make(.press)
+            p.elementReference = element(id)
+            return p
         case .insertUserText(let id, let reference):
             var p = make(.insertUserText)
             p.elementReference = element(id)
@@ -105,6 +127,10 @@ struct CommandRemotePayload: Sendable {
             var p = make(.insertUserText)
             p.elementReference = element(id)
             p.text = unquotedRange(range) ?? Self.invalidTextRange
+            return p
+        case .confirmField(let id):
+            var p = make(.confirmField)
+            p.elementReference = element(id)
             return p
         case .clarify:
             return make(.clarify)
@@ -175,13 +201,49 @@ struct CommandRemotePayload: Sendable {
         }
     }
 
+    /// The element's label exactly as the provider may see it, or nil when it
+    /// is secure, has no label, a blank one, or one the provider would reject
+    /// (too long, or a control or format character). An unusable label is
+    /// left out rather than changed, and never invalidates the whole request.
+    static func describedLabel(_ element: AccessibilityElement) -> String? {
+        guard !element.isSecure, let label = element.label, !label.allSatisfy(\.isWhitespace),
+              ProviderRequestDraft.isDescribableLabel(label) else { return nil }
+        return label
+    }
+
+    /// `focus searchField "Search": verified`, for the model's next request,
+    /// or nil when no summary fits. Role and only the label that was described
+    /// to the model; a label that was left out is left out here too.
+    static func verifiedOutcome(_ action: CommandAction, direction: AccessibilityScrollDirection?,
+                                element: AccessibilityElement?) -> String? {
+        var summary = "\(action)"
+        if let direction { summary += " \(direction)" }
+        summary += " \(roleName(element?.role))"
+        if let label = element.flatMap(describedLabel) {
+            let allowance = max(0, ProviderRequestLimits.priorOutcomeCharacters - summary.count - 16)
+            summary += " \"\(label.prefix(allowance))\""
+        }
+        summary += ": verified"
+        let clean = explanation(summary)
+        guard clean.count <= ProviderRequestLimits.priorOutcomeCharacters,
+              !ProviderRequestDraft.hasControlCharacters(clean) else { return nil }
+        return clean
+    }
+
     /// Operations the element exposes. The core still decides what a proposal may do.
-    static func offeredActions(_ element: AccessibilityElement) -> Set<ProposalElementAction> {
+    /// Submitting is offered only for the focused field that lists `AXConfirm`.
+    static func offeredActions(_ element: AccessibilityElement, focused: Bool = false) -> Set<ProposalElementAction> {
         var actions: Set<ProposalElementAction> = [.highlight]
         if element.actions.contains(.focus) { actions.insert(.focus) }
         if element.role == .scrollArea, element.actions.contains(.scroll) { actions.insert(.scroll) }
         if element.role == .menuButton, element.actions.contains(.openMenu) { actions.insert(.openMenu) }
+        // Only a button whose label is described can be pressed: the approval
+        // must name it, and the model must see the same name.
+        if element.role == .button, element.actions.contains(.press),
+           describedLabel(element) != nil { actions.insert(.press) }
         if element.role.isEditable, !element.isSecure, element.actions.contains(.insertText) { actions.insert(.insertUserText) }
+        if focused, element.role.isSingleLineField, !element.isSecure, element.isEnabled, element.isVisible,
+           element.actions.contains(.confirm) { actions.insert(.confirmField) }
         return actions
     }
 

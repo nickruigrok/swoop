@@ -17,6 +17,8 @@ final class FakeAXBackend: AccessibilityBackend, @unchecked Sendable {
         var readError: AXCallError?
         /// Error returned for reads of one attribute only.
         var attributeErrors: [String: AXCallError] = [:]
+        /// Error returned for reads of the action list only.
+        var actionsError: AXCallError?
         var applyError: AXCallError?
         /// Added to the reported total of array attributes, as when an app
         /// reports more items than it returns.
@@ -187,7 +189,7 @@ final class FakeAXBackend: AccessibilityBackend, @unchecked Sendable {
         record("actions", node)
         return withLock {
             guard let spec = specs[node] else { return .failure(.invalidElement) }
-            if let error = spec.readError { return .failure(error) }
+            if let error = spec.readError ?? spec.actionsError { return .failure(error) }
             return .success(spec.actions)
         }
     }
@@ -228,6 +230,13 @@ final class FakeAXBackend: AccessibilityBackend, @unchecked Sendable {
                 }
             case .showMenu:
                 spec.attributes["AXExpanded"] = .bool(true)
+            case .press:
+                break
+            case .confirm:
+                // Like a chat input: the submission clears the field.
+                spec.attributes["AXValue"] = .string("")
+                spec.attributes["AXNumberOfCharacters"] = .number(0)
+                spec.attributes["AXSelectedTextRange"] = .range(location: 0, length: 0)
             }
             specs[node] = spec
             return .success(())

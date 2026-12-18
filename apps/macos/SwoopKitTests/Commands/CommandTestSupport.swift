@@ -316,7 +316,12 @@ final class DraftAnsweringAssistant: CommandRemoteAssistant, @unchecked Sendable
     private var _drafts: [ProviderRequestDraft] = []
     private var _approvals: [PreviewApproval?] = []
 
-    init(answer: @escaping @Sendable (ProviderRequestDraft) -> String) { self.answer = answer }
+    private let afterImageWithdrawal: Latch?
+
+    init(afterImageWithdrawal: Latch? = nil, answer: @escaping @Sendable (ProviderRequestDraft) -> String) {
+        self.afterImageWithdrawal = afterImageWithdrawal
+        self.answer = answer
+    }
 
     /// Drafts actually submitted, in order.
     var drafts: [ProviderRequestDraft] { lock.withLock { _drafts } }
@@ -330,6 +335,7 @@ final class DraftAnsweringAssistant: CommandRemoteAssistant, @unchecked Sendable
                       expectedGeneration: ProviderGeneration) async throws(ProviderFailure) {
         try await coordinator.grantConsent(targetToken: targetToken, allowsImages: allowsImages,
                                            expectedSelection: expectedSelection, expectedGeneration: expectedGeneration)
+        if !allowsImages { await afterImageWithdrawal?.wait() }
     }
     func revokeConsent() async { await coordinator.revokeConsent() }
     func cancelActiveWork() async -> ProviderGeneration { await coordinator.cancelActiveWork() }
@@ -342,7 +348,8 @@ final class DraftAnsweringAssistant: CommandRemoteAssistant, @unchecked Sendable
         await coordinator.discardPrepared(prepared)
     }
 
-    func submit(_ prepared: PreparedProviderRequest, approval: PreviewApproval?) async -> ProviderSubmissionResult {
+    func submit(_ prepared: PreparedProviderRequest, approval: PreviewApproval?,
+                admission: ProviderSendAdmission?) async -> ProviderSubmissionResult {
         let draft = prepared.request.draft
         lock.withLock {
             _drafts.append(draft)
@@ -438,9 +445,10 @@ final class HookedAssistant: CommandRemoteAssistant, @unchecked Sendable {
         await coordinator.discardPrepared(prepared)
     }
 
-    func submit(_ prepared: PreparedProviderRequest, approval: PreviewApproval?) async -> ProviderSubmissionResult {
+    func submit(_ prepared: PreparedProviderRequest, approval: PreviewApproval?,
+                admission: ProviderSendAdmission?) async -> ProviderSubmissionResult {
         await enter("submit", prepared.request.draft.instruction)
-        return await coordinator.submit(prepared, approval: approval)
+        return await coordinator.submit(prepared, approval: approval, admission: admission)
     }
 
     /// Entries of the log that start with one of `points`.

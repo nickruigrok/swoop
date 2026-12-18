@@ -93,6 +93,32 @@ struct FixtureLayoutTests {
         #expect(saveTitles.count == 2, "exactly two Save buttons, for the ambiguity check")
     }
 
+    @Test("Custom surface tiles implement the button press, so Accessibility can list their actions")
+    func tilePress() {
+        // A plain NSAccessibilityElement only inherits the base press. With
+        // the button role and no override its remote action list fails
+        // (kAXErrorFailure), and a client that fails closed can never
+        // describe the tile, so the window never reads as complete.
+        let selector = #selector(NSAccessibilityElement.accessibilityPerformPress)
+        let base = class_getMethodImplementation(NSAccessibilityElement.self, selector)
+        let surface = content.customSurface
+        #expect(surface.tileElements.allSatisfy { class_getMethodImplementation(type(of: $0), selector) != base })
+        #expect(surface.tilePresses.isEmpty, "nothing is pressed while building the window")
+        #expect(surface.tileElements[0].accessibilityPerformPress())
+        #expect(surface.tileElements[2].accessibilityPerformPress())
+        #expect(surface.tilePresses == [0, 2])
+
+        // Hiding the labels removes semantics only: the tiles stay pressable buttons.
+        content.hideLabelsToggle.state = .on
+        content.toggleHiddenLabels()
+        #expect(surface.tileElements.allSatisfy { $0.accessibilityRole() == .button && $0.isAccessibilityEnabled() })
+        #expect(surface.tileElements.allSatisfy { class_getMethodImplementation(type(of: $0), selector) != base })
+        #expect(surface.tileElements[1].accessibilityPerformPress())
+        #expect(surface.tilePresses == [0, 2, 1])
+        content.hideLabelsToggle.state = .off
+        content.toggleHiddenLabels()
+    }
+
     @Test("Custom surface labels can be hidden")
     func hiddenLabels() {
         #expect(content.customSurface.exposedTileLabels == ["Settings", "Share", "Archive"])

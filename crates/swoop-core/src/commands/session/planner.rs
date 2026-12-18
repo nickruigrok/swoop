@@ -131,6 +131,10 @@ pub(super) fn refusal(
     {
         return Some((Reason::TargetChanged, true));
     }
+    // Relabeled since it was planned and shown: the user never saw this control.
+    if facts.label_changed {
+        return Some((Reason::TargetChanged, false));
+    }
     if facts.blocked {
         return Some((Reason::BlockedByDialog, false));
     }
@@ -175,6 +179,38 @@ pub(super) fn refusal(
         {
             return Some((Reason::TargetChanged, false));
         }
+    }
+    if action.kind == ActionKind::ConfirmField {
+        return confirm_refusal(action, facts, approved);
+    }
+    None
+}
+
+/// Submitting a field needs the field itself focused (never moved there for
+/// the submission) and its value readable, so the approval can show exactly
+/// what is submitted and the result can be checked. The dispatch re-read must
+/// show the very value the user approved. None of these refusals retries.
+fn confirm_refusal(
+    action: &Planned,
+    facts: &Facts,
+    approved: Option<&Facts>,
+) -> Option<(Reason, bool)> {
+    if facts.focused_element_id != Some(action.element_id) {
+        return Some((Reason::FocusChanged, false));
+    }
+    // A single-line approval must be able to display all the submitted
+    // text without line breaks, directional overrides or truncation.
+    if facts
+        .value
+        .as_deref()
+        .is_none_or(|value| crate::commands::grammar::validate_literal(value).is_err())
+    {
+        return Some((Reason::ValueUnreadable, false));
+    }
+    if let Some(approved) = approved
+        && approved.value != facts.value
+    {
+        return Some((Reason::TargetChanged, false));
     }
     None
 }

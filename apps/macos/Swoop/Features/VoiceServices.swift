@@ -11,23 +11,30 @@ import SwoopKit
 /// idle Swoop holds no global key and no device observer. Detaching cancels
 /// any recording, forgets held triggers, clears the last outcome (including a
 /// retained transcript), stops device observation and unregisters the shortcut.
+///
+/// Hands-free conversation is off for every new session and turns on only
+/// from the panel's explicit Start Hands-Free action. Detaching stops it.
 @MainActor
 final class VoiceServices {
     let pushToTalk: PushToTalkController
     let shortcut: TalkShortcutService
+    let conversation: VoiceConversationController
     private weak var owner: SessionModel?
     private var cancellables: Set<AnyCancellable> = []
 
     static func live() -> VoiceServices {
-        VoiceServices(
-            pushToTalk: PushToTalkController(engine: SystemSpeechEngine()),
-            shortcut: TalkShortcutService(registrar: CarbonHotKeyRegistrar.shared, store: UserDefaultsTalkShortcutStore())
+        let pushToTalk = PushToTalkController(engine: SystemSpeechEngine())
+        return VoiceServices(
+            pushToTalk: pushToTalk,
+            shortcut: TalkShortcutService(registrar: CarbonHotKeyRegistrar.shared, store: UserDefaultsTalkShortcutStore()),
+            conversation: VoiceConversationController(pushToTalk: pushToTalk, readback: SystemSpeechReadback())
         )
     }
 
-    init(pushToTalk: PushToTalkController, shortcut: TalkShortcutService) {
+    init(pushToTalk: PushToTalkController, shortcut: TalkShortcutService, conversation: VoiceConversationController? = nil) {
         self.pushToTalk = pushToTalk
         self.shortcut = shortcut
+        self.conversation = conversation ?? VoiceConversationController(pushToTalk: pushToTalk)
         pushToTalk.bind(to: shortcut)
         pushToTalk.onOutcome = { [weak self] outcome in self?.owner?.receive(outcome) }
         // `$capability` publishes before the property changes, so use the value.
@@ -46,6 +53,7 @@ final class VoiceServices {
     func attach(_ session: SessionModel) {
         if let owner, owner !== session { detach(owner) }
         owner = session
+        conversation.reset()
         updateRegistration(pushToTalk.beginSession())
     }
 
@@ -55,6 +63,8 @@ final class VoiceServices {
     func detach(_ session: SessionModel) {
         guard owner === session else { return }
         owner = nil
+        // Closes the microphone and stops reading aloud before push to talk detaches.
+        conversation.reset()
         pushToTalk.endSession()
         shortcut.deactivate()
     }
@@ -75,7 +85,7 @@ enum VoiceText {
         case .available:
             "Hold the talk button or shortcut and speak. Speech is recognized on this Mac and audio is never sent anywhere."
         case .permissionRequired:
-            "Voice needs Microphone and Speech Recognition access. Swoop listens only while you hold the talk button or shortcut, and recognizes speech on this Mac."
+            "Voice needs Microphone and Speech Recognition access. Swoop listens only while you hold the talk button or shortcut, or while you have hands-free on, and recognizes speech on this Mac."
         case .denied(.microphone):
             "Microphone access is off for Swoop. You can type your request, or turn access on in System Settings."
         case .denied(.speechRecognition):
@@ -98,6 +108,35 @@ enum VoiceText {
         case .noSpeech: "Didn't hear anything."
         case .audioOverflow, .audioInterrupted: "Audio was interrupted. Request discarded."
         case .recognitionFailed, .startFailed, .finalizationTimedOut: "Couldn't recognize speech. Type your request instead."
+        }
+    }
+
+    static func conversationPhase(_ phase: VoiceConversationPhase) -> String {
+        switch phase {
+        case .off: "Hands-free is off."
+        case .listening: "Listening, even in other apps. Pause to finish your request."
+        case .finishing: "Finishing…"
+        case .waiting: "Working on it. The microphone is off."
+        case .awaitingApproval: "Waiting for your approval. Approve or reject here; speech can't approve. The microphone is off."
+        case .speaking: "Reading the response aloud. The microphone is off."
+        }
+    }
+
+    /// Shown with the hands-free control while typing outside Swoop's panel
+    /// can't be observed (Input Monitoring off or not running).
+    static let handsFreeTypingUnwatched =
+        "Without Input Monitoring, Swoop can't tell when you type in other apps, so hands-free keeps listening there. Choose Stop Hands-Free when you're done."
+
+    /// Why hands-free ended, or nil when there is nothing worth saying.
+    static func conversationEnd(_ end: VoiceConversationEnd) -> String? {
+        switch end {
+        case .user, .sessionEnded: nil
+        case .typed: "Hands-free stopped because you typed. A spoken request it hadn't handed over yet was discarded."
+        case .pushToTalk: "Hands-free stopped because you used push to talk."
+        case .noSpeech: "Hands-free stopped because nothing was heard."
+        case .failed(let failure): "Hands-free stopped. \(VoiceText.failure(failure))"
+        case .interrupted: "Hands-free stopped because the request was interrupted."
+        case .unavailable(let capability): "Hands-free stopped. \(VoiceText.capability(capability))"
         }
     }
 

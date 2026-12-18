@@ -33,7 +33,7 @@ pub use session::CommandSession;
 pub use verify::{Facts, ScrollFacts, TextRange};
 
 /// Version of `include/swoop_commands.h`. Bump on any layout or semantic change.
-pub const COMMANDS_ABI_VERSION: u32 = 8;
+pub const COMMANDS_ABI_VERSION: u32 = 9;
 
 /// Session state. Values are ABI tags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +95,8 @@ pub enum Reason {
     Located = 1,
     /// The session is in Guide: highlighting instead of acting.
     GuideOnly = 2,
-    /// The target cannot be acted on in v1 (for example a plain button).
+    /// The target cannot take the requested primitive (for example a local
+    /// "click" on a plain button, which only a model-proposed press can act on).
     ActionUnsupported = 3,
     Ambiguous = 4,
     NotFound = 5,
@@ -122,7 +123,8 @@ pub enum Reason {
     ApprovalRejected = 22,
     ApprovalExpired = 23,
     Verified = 24,
-    /// "Couldn't verify": no conclusive evidence before the deadline.
+    /// "Couldn't verify": no conclusive evidence before the deadline, or a
+    /// submitted press, whose effect cannot be observed.
     Unverified = 25,
     Boundary = 26,
     VerificationFailed = 27,
@@ -270,6 +272,10 @@ pub mod flags {
     pub const UNCERTAIN_EFFECT: u32 = 64;
     /// Set by the C ABI when `bounds` is meaningful.
     pub const HAS_BOUNDS: u32 = 128;
+    /// A native step was verified, independent of how the task continues.
+    pub const STEP_VERIFIED: u32 = 256;
+    /// The available controls were truncated or the window scan was incomplete.
+    pub const PARTIAL_ELEMENTS: u32 = 512;
 }
 
 /// One decision returned by every [`CommandSession`] call.

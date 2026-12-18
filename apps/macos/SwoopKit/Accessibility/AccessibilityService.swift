@@ -34,8 +34,9 @@ public enum AccessibilityFactsPurpose: Sendable {
 /// * **Decisions stay in the core.** The service reports elements, facts and
 ///   whether a dispatch was submitted. Target matching, policy and
 ///   verification verdicts belong to `swoop-core`'s command engine.
-/// * **Effects.** Only focus, one small scroll increment, `AXShowMenu` and
-///   insertion of an approved literal, each through Accessibility, at most
+/// * **Effects.** Only focus, one small scroll increment, `AXShowMenu`,
+///   `AXPress` on an approved, labeled `AXButton` and insertion of an
+///   approved literal, each through Accessibility, at most
 ///   once per action ID, after fresh preconditions, independent final checks
 ///   (classification, scroll bar identity, active application, focus, the
 ///   selected window as the focused window, secure input) and a final ``DispatchGate`` check immediately before the call.
@@ -494,7 +495,9 @@ public actor AccessibilityService<Backend: AccessibilityBackend> {
         case .failure(let refusal): return refuse(refusal)
         }
 
-        if let refusal = finalCheck(node: node, fresh: fresh.facts, scrollBar: scrollBar, state: state) { return refuse(refusal) }
+        if let refusal = finalCheck(node: node, fresh: fresh.facts, scrollBar: scrollBar, exactRole: request.primitive == .press, state: state) {
+            return refuse(refusal)
+        }
         if backend.isSecureEventInputEnabled() { return refuse(.secureInputActive) }
 
         // The last check before the native call: nothing may start after a
@@ -518,12 +521,13 @@ public actor AccessibilityService<Backend: AccessibilityBackend> {
     /// the application's focused window is the selected window with no sheet,
     /// dialog or modal state. A readable focused element alone is not that
     /// proof: another window or an unreadable focused window refuses too.
-    private func finalCheck(node: Node, fresh: AccessibilityFacts, scrollBar: Node?, state: ScopeState) -> DispatchRefusal? {
+    /// `exactRole` (a press) refuses a pop-up or menu button that reads as a button.
+    private func finalCheck(node: Node, fresh: AccessibilityFacts, scrollBar: Node?, exactRole: Bool, state: ScopeState) -> DispatchRefusal? {
         let processID = state.scope.processID
         do throws(AXCallError) {
             let now = try reader.classification(of: node)
             if now.secure { return .secureField }
-            guard now.role == fresh.role || (now.role == .menuButton && fresh.role == .button) else { return .targetChanged }
+            guard now.role == fresh.role || (!exactRole && now.role == .menuButton && fresh.role == .button) else { return .targetChanged }
             if let scrollBar {
                 guard try reader.verticalScrollBar(of: node, processID: processID) == scrollBar else { return .targetChanged }
             }
@@ -545,7 +549,9 @@ public actor AccessibilityService<Backend: AccessibilityBackend> {
         switch primitive {
         case .focus: return .success((node, .setFocused))
         case .openMenu: return .success((node, .showMenu))
+        case .press: return .success((node, .press))
         case .insertText(let text): return .success((node, .replaceSelectedText(text)))
+        case .confirmField: return .success((node, .confirm))
         case .scroll(let direction):
             guard let bar = scrollBar else { return .failure(.unsupportedAction) }
             do throws(AXCallError) {
@@ -783,7 +789,8 @@ public actor AccessibilityService<Backend: AccessibilityBackend> {
                 value: value,
                 selection: selection,
                 scroll: scroll,
-                menuOpen: menuOpen
+                menuOpen: menuOpen,
+                label: isSecure ? nil : description.label
             )
             return FactsRead(facts: facts, scrollBar: description.role == .scrollArea ? scrollBar : nil)
         } catch {

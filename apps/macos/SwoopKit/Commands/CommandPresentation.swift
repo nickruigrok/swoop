@@ -16,6 +16,7 @@ public struct CommandStatus: Sendable, Equatable {
     public var canResume = false
     /// A submitted primitive may have taken effect without verification.
     public var effectUncertain = false
+    public var verifiedSteps = 0
     /// Display-only text from the last model proposal.
     public var modelExplanation: String?
     /// Why Accessibility work stopped, when that ended or interrupted a task.
@@ -121,8 +122,9 @@ public struct CommandApproval: Sendable, Equatable, Identifiable {
     public var elementID: UInt64
     public var bounds: CGRect?
     public var geometryRevision: UInt64
-    /// For insertion: exactly the text that will be inserted. For a payload:
-    /// the instruction that will be sent. In memory only; never log it.
+    /// For insertion: exactly the text that will be inserted. For submitting
+    /// a field: exactly the field contents that will be submitted. For a
+    /// payload: the instruction that will be sent. In memory only; never log it.
     public var text: String?
     /// The exact outbound payload for a payload approval.
     public var preview: RequestPreview?
@@ -131,6 +133,10 @@ public struct CommandApproval: Sendable, Equatable, Identifiable {
     public var isModelProposed: Bool
     /// Engine time at which the approval expires (a deadline reached exactly is expired).
     public var expiresAt: UInt64?
+    /// The target's approved label and role from the planned snapshot, for an
+    /// action approval. A press names exactly this control.
+    public var label: String? = nil
+    public var role: AccessibilityRole? = nil
 }
 
 /// Remote help as the panel presents it, derived from the session.
@@ -181,7 +187,7 @@ extension CommandReason {
         case .targetChanged: "The window changed. Ask again."
         case .focusChanged: "Focus moved, so Swoop stopped."
         case .blockedByDialog: "A dialog is in the way."
-        case .budgetExhausted: "Swoop stopped: this task needs too many steps."
+        case .budgetExhausted: "Swoop reached the task limit. Check the window before continuing."
         case .executionTimeout: "Swoop stopped: this task took too long."
         case .interrupted: "You took over. Swoop stopped."
         case .resumeNotAllowed: "Something may already have happened. Make a new request instead of resuming."
@@ -205,7 +211,7 @@ extension CommandReason {
         case .visualGuidance: "Approximate location from the window image."
         case .consentChanged: ""
         case .listeningStarted: "Listening…"
-        case .valueUnreadable: "Swoop can't read this field's text, so it can't type here safely."
+        case .valueUnreadable: "Swoop couldn't read or safely preview the field contents. Nothing was typed or submitted."
         case .providerCancelled: "Cancelled."
         case .providerAuthorizationExpired: "The sign-in expired. Sign in again to continue."
         case .providerPermissionDenied: "Remote help is not permitted for this request."

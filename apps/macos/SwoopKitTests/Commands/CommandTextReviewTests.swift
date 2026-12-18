@@ -252,6 +252,82 @@ struct CommandTextReviewTests {
         await expectNotSent(h, assistant, provider)
     }
 
+    // The takeover signals are read on the main actor after the test's own
+    // synchronous turn: Send below runs before the session hears of the move.
+
+    @Test("Pointer travel to Send during a review does not interrupt the sent request when its signal is read late")
+    func lateReviewPointerTravelAfterSend() async throws {
+        let (h, assistant, provider) = try await harness()
+        try await grantDefault(h)
+        let approval = try await reviewFor(h)
+
+        h.physicalInput(.pointerMove)
+        #expect(h.scene.gate.state.cancellation == nil)
+        h.session.approve(approval)
+        #expect(await eventually { h.session.status.state == .ready && h.session.highlight != nil })
+        await h.session.settle()
+        #expect(!h.decisions.contains { $0.reason == .interrupted })
+        #expect(await provider.receivedBodies.count == 1)
+        #expect(assistant.calls("submit") == ["submit:\(Self.request)"])
+    }
+
+    @Test("Pointer travel to Approve on an image payload does not interrupt the sent request when its signal is read late")
+    func lateImagePointerTravelAfterApprove() async throws {
+        let (h, _, provider) = try await harness(images: true, imageSource: SolidImageSource())
+        let offer = try #require(h.session.remote.consentOffer)
+        try await h.session.grantConsent(offer, allowingImages: true, reviewingText: false)
+        await h.submit("find the settings icon")
+        let approval = try #require(h.session.approval)
+        #expect(approval.image != nil)
+        #expect(h.scene.gate.state.phase == .awaitingApproval)
+
+        h.physicalInput(.pointerMove)
+        #expect(h.scene.gate.state.cancellation == nil)
+        h.session.approve(approval)
+        #expect(await eventually { h.session.status.state == .ready && h.session.highlight != nil })
+        await h.session.settle()
+        #expect(!h.decisions.contains { $0.reason == .interrupted })
+        #expect(await provider.receivedBodies.count == 1)
+    }
+
+    @Test("A takeover before an approved image payload's queued send discards it, even when typing overflows its signals")
+    func takeoverBeforeQueuedImageSend() async throws {
+        let (h, assistant, provider) = try await harness(images: true, imageSource: SolidImageSource())
+        let offer = try #require(h.session.remote.consentOffer)
+        try await h.session.grantConsent(offer, allowingImages: true, reviewingText: false)
+        await h.submit("find the settings icon")
+        let approval = try #require(h.session.approval)
+        #expect(approval.image != nil)
+        #expect(await assistant.coordinator.state.pendingRequestID != nil)
+        // Stay on the main actor until takeover so the queued send cannot run first.
+        h.session.approve(approval)
+        #expect(h.scene.gate.state.phase == .acting)
+        // A panel click takes the stream's first slot; the key's `.cancelled`
+        // and input are pushed out by 70 typing notices. Only the gate knows.
+        h.physicalInput(process: AXFixtureScene.ownPID)
+        h.physicalInput(.key)
+        #expect(h.scene.gate.state.cancellation == .userInput)
+        for _ in 0..<70 { h.physicalInput(.key) }
+        await h.session.settle()
+        #expect(await eventually { h.session.status.state == .interrupted })
+        await expectNotSent(h, assistant, provider)
+        #expect(await assistant.coordinator.state.inFlightRequestID == nil)
+        #expect(h.session.approval == nil)
+        #expect(h.session.highlight == nil)
+        #expect(await eventually { !h.session.remote.isBusy })
+        #expect(h.session.remote.consentsToImages, "a takeover never withdraws consent")
+
+        // The next image request is approved and sent once, as usual.
+        await h.submit("find the settings icon")
+        let next = try #require(h.session.approval)
+        #expect(next.image != nil)
+        h.session.approve(next)
+        #expect(await eventually { h.session.status.state == .ready && h.session.highlight != nil })
+        await h.session.settle()
+        #expect(await provider.receivedBodies.count == 1)
+        #expect(assistant.calls("submit").count == 1)
+    }
+
     @Test("Image payloads always need approval, even with text review off")
     func imagesAlwaysApproved() async throws {
         let source = SolidImageSource()
@@ -273,11 +349,58 @@ struct CommandTextReviewTests {
         await h.session.settle()
         #expect(await provider.receivedBodies.isEmpty)
     }
+
+    @Test("Model goals ask for a fresh window image per request only with image consent, and each image waits for approval")
+    func goalImagesFollowImageConsent() async throws {
+        let source = SolidImageSource()
+        let (h, assistant, provider) = try await harness(images: true, imageSource: source)
+        let offer = try #require(h.session.remote.consentOffer)
+        try await h.session.grantConsent(offer, allowingImages: false, reviewingText: false)
+
+        // Text-only consent: a goal over a complete window never captures.
+        h.session.submit("where is the gear", modelFirst: true)
+        await h.session.settle()
+        #expect(source.requests == 0)
+        #expect(h.session.approval == nil)
+        #expect(await provider.receivedBodies.count == 1)
+
+        // The explicit opt-in: every goal asks for its own new image.
+        let upgrade = try #require(h.session.remote.consentOffer)
+        try await h.session.grantConsent(upgrade, allowingImages: true, reviewingText: false)
+        #expect(h.session.remote.consentsToImages)
+        for attempt in 1...2 {
+            h.session.submit("where is the gear", modelFirst: true)
+            await h.session.settle()
+            let approval = try #require(h.session.approval)
+            #expect(approval.kind == .payload)
+            #expect(approval.image != nil)
+            #expect(source.requests == attempt)
+            h.session.reject(approval)
+            await h.session.settle()
+        }
+        // The same text without model interpretation stays text-only.
+        await h.submit("where is the gear")
+        #expect(source.requests == 2)
+        #expect(assistant.calls("submit").count == 2, "only the two text-only sends")
+        #expect(await provider.receivedBodies.count == 2)
+    }
+
+    @Test("The model is told a region is for unlabeled areas and is only ever shown")
+    func regionInstructions() {
+        #expect(ProposalSchema.instructions.contains("unlabeled icon or area"))
+        #expect(ProposalSchema.instructions.contains("never clicked"))
+    }
 }
 
 /// One solid PNG covering the whole window at the requested geometry.
-private struct SolidImageSource: CommandImageSource {
+/// Counts the images it was asked for.
+private final class SolidImageSource: CommandImageSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _requests = 0
+    var requests: Int { lock.withLock { _requests } }
+
     func payloadImage(geometry: AccessibilityGeometry, generation: UInt64) async -> CommandPayloadImage? {
+        lock.withLock { _requests += 1 }
         guard let png = ModelVerification.solidPNG(red: 0, green: 1, blue: 0, size: 8) else { return nil }
         return CommandPayloadImage(image: ApprovedImage(data: png, format: .png, pixelWidth: 8, pixelHeight: 8),
                                    geometryRevision: geometry.revision)

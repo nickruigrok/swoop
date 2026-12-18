@@ -9,6 +9,12 @@ public enum NativePrimitive: Sendable, Equatable {
     case openMenu
     /// The user's approved literal, inserted once at the verified selection.
     case insertText(String)
+    /// `AXPress` on the approved, labeled plain button. Its effect cannot be
+    /// observed, so it is never verified and never replayed.
+    case press
+    /// `AXConfirm` on the focused, non-secure single-line field that lists
+    /// it, once. The contents submitted are the approved value, re-read.
+    case confirmField
 
     public var requiredAction: AccessibilityActions {
         switch self {
@@ -16,6 +22,8 @@ public enum NativePrimitive: Sendable, Equatable {
         case .scroll: .scroll
         case .openMenu: .openMenu
         case .insertText: .insertText
+        case .press: .press
+        case .confirmField: .confirm
         }
     }
 }
@@ -119,6 +127,11 @@ enum DispatchPreconditions {
             return fresh.role == .scrollArea ? nil : .unsupportedAction
         case .openMenu:
             return fresh.role == .menuButton ? nil : .unsupportedAction
+        case .press:
+            guard fresh.role == .button, authorized.role == .button else { return .unsupportedAction }
+            // The control must still carry exactly the label the user approved.
+            guard let label = fresh.label, !label.allSatisfy(\.isWhitespace), label == authorized.label else { return .targetChanged }
+            return nil
         case .insertText(let text):
             guard fresh.role.isEditable else { return .unsupportedAction }
             guard AccessibilityClassifier.literalProblem(text) == nil else { return .invalidLiteral }
@@ -127,6 +140,15 @@ enum DispatchPreconditions {
             // preview the user approved no longer describes the effect.
             guard let value = fresh.value, let selection = fresh.selection,
                   value == authorized.value, selection == authorized.selection else { return .textStateChanged }
+            return nil
+        case .confirmField:
+            guard fresh.role.isSingleLineField else { return .unsupportedAction }
+            guard fresh.label == authorized.label else { return .targetChanged }
+            guard fresh.focus == .element(elementID) else { return .focusChanged }
+            // The contents submitted must be exactly the ones the user approved.
+            guard let value = fresh.value, let approved = authorized.value,
+                  value.utf8.elementsEqual(approved.utf8),
+                  AccessibilityClassifier.literalProblem(value) == nil else { return .textStateChanged }
             return nil
         }
     }
@@ -150,6 +172,8 @@ extension NativePrimitive: CustomStringConvertible, CustomDebugStringConvertible
         case .scroll(let direction): "scroll(\(direction))"
         case .openMenu: "openMenu"
         case .insertText(let text): "insertText(<\(text.utf8.count) bytes>)"
+        case .press: "press"
+        case .confirmField: "confirmField"
         }
     }
 

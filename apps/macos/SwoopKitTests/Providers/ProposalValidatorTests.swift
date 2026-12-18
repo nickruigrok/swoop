@@ -211,3 +211,57 @@ extension Result {
         return nil
     }
 }
+
+extension ProposalValidatorTests {
+    private static let pressRequest = ProviderRequest(
+        id: ProviderRequestID(), generation: ProviderGeneration(4),
+        draft: ProviderRequestDraft(instruction: "send it", elements: [
+            ProposalElement(id: "e1", role: "button", label: "Send", actions: [.highlight, .focus, .press]),
+            ProposalElement(id: "e2", role: "button", label: "Filters", actions: [.highlight, .openMenu]),
+        ], userTexts: [], priorOutcomes: [], image: nil))
+
+    @Test("Press names exactly one element that offers it, and nothing else")
+    func press() throws {
+        let request = Self.pressRequest
+        let proposal = try validate(ProposalFixtures.json(kind: "press", element: "e1"), request: request).get()
+        #expect(proposal.action == .press(elementID: "e1"))
+        #expect(validate(ProposalFixtures.json(kind: "press", element: "e2"), request: request).failure == .invalidResponse(.actionNotOffered))
+        #expect(validate(ProposalFixtures.json(kind: "press", element: "e9"), request: request).failure == .invalidResponse(.unknownElement))
+        #expect(validate(ProposalFixtures.json(kind: "press"), request: request).failure == .invalidResponse(.missingField))
+        #expect(validate(ProposalFixtures.json(kind: "press", element: "e1", direction: "down"), request: request).failure
+            == .invalidResponse(.invalidValue))
+        #expect(validate(ProposalFixtures.json(kind: "press", element: "e1", textRef: "t1"), request: request).failure
+            == .invalidResponse(.invalidValue))
+        #expect(ProposalSchema.kinds.contains("press"))
+    }
+}
+
+@Suite("Submitting a field: proposal validation")
+struct ConfirmFieldProposalTests {
+    private func request(offering actions: Set<ProposalElementAction>) -> ProviderRequest {
+        let draft = ProviderRequestDraft(instruction: "send my message",
+                                         elements: [ProposalElement(id: "e1", role: "textField", label: "Message", actions: actions)])
+        return ProviderRequest(id: ProviderRequestID(), generation: ProviderGeneration(1), draft: draft)
+    }
+
+    private func validate(_ text: String, _ request: ProviderRequest) -> Result<ProviderProposal, ProviderFailure> {
+        Result { () throws(ProviderFailure) in try ProposalValidator.validate(text, for: request) }
+    }
+
+    @Test("Names one offered element and nothing else")
+    func confirmField() throws {
+        let offered = request(offering: [.highlight, .confirmField])
+        #expect(try validate(ProposalFixtures.json(kind: "confirmField", element: "e1"), offered).get().action
+            == .confirmField(elementID: "e1"))
+        #expect(validate(ProposalFixtures.json(kind: "confirmField", element: "e1"), request(offering: [.highlight, .focus])).failure
+            == .invalidResponse(.actionNotOffered))
+        #expect(validate(ProposalFixtures.json(kind: "confirmField", element: "e2"), offered).failure == .invalidResponse(.unknownElement))
+        #expect(validate(ProposalFixtures.json(kind: "confirmField"), offered).failure == .invalidResponse(.missingField))
+        #expect(validate(ProposalFixtures.json(kind: "confirmField", element: "e1", textRef: "t1"), offered).failure
+            == .invalidResponse(.invalidValue))
+        #expect(validate(ProposalFixtures.json(kind: "confirmField", element: "e1", direction: "down"), offered).failure
+            == .invalidResponse(.invalidValue))
+        #expect(validate(ProposalFixtures.json(kind: "confirmField", element: "e1", region: ["x": 0, "y": 0, "width": 1, "height": 1]),
+                         offered).failure == .invalidResponse(.invalidValue))
+    }
+}

@@ -226,6 +226,8 @@ fn header_state_mode_intent_and_action_codes_match_the_engine() {
         ActionKind::Scroll,
         ActionKind::OpenMenu,
         ActionKind::InsertText,
+        ActionKind::Press,
+        ActionKind::ConfirmField,
     ] {
         check(
             &d,
@@ -257,6 +259,8 @@ fn header_flag_bits_match_the_engine() {
         ("RESUMABLE", flags::RESUMABLE),
         ("UNCERTAIN_EFFECT", flags::UNCERTAIN_EFFECT),
         ("HAS_BOUNDS", flags::HAS_BOUNDS),
+        ("STEP_VERIFIED", flags::STEP_VERIFIED),
+        ("PARTIAL_ELEMENTS", flags::PARTIAL_ELEMENTS),
     ] {
         check(&d, &format!("SWOOP_CMD_FLAG_{name}"), i64::from(value));
     }
@@ -269,6 +273,7 @@ fn header_flag_bits_match_the_engine() {
         ("AT_SCROLL_END", fact_flag::AT_SCROLL_END),
         ("MENU_STATE_READABLE", fact_flag::MENU_STATE_READABLE),
         ("MENU_OPEN", fact_flag::MENU_OPEN),
+        ("LABEL_CHANGED", fact_flag::LABEL_CHANGED),
     ] {
         check(&d, &format!("SWOOP_CMD_FACT_{name}"), i64::from(value));
     }
@@ -293,6 +298,8 @@ fn header_proposal_role_and_capability_codes_match_the_engine() {
         ("CLARIFY", kind::CLARIFY),
         ("DONE", kind::DONE),
         ("UNSUPPORTED", kind::UNSUPPORTED),
+        ("PRESS", kind::PRESS),
+        ("CONFIRM_FIELD", kind::CONFIRM_FIELD),
     ] {
         check(&d, &format!("SWOOP_CMD_PROPOSAL_{name}"), i64::from(value));
     }
@@ -317,6 +324,8 @@ fn header_proposal_role_and_capability_codes_match_the_engine() {
         ("SCROLL", 2),
         ("OPEN_MENU", 4),
         ("INSERT_TEXT", 8),
+        ("PRESS", 16),
+        ("CONFIRM", 32),
     ] {
         check(&d, &format!("SWOOP_CMD_ACTIONS_{name}"), value);
     }
@@ -447,10 +456,11 @@ fn lifecycle_and_config_validation() {
     // search field of an incomplete enumeration with reason
     // INCOMPLETE_ENUMERATION. Version 7 accepts "find search then type".
     // Version 8 adds submit_goal, whose text the local grammar never reads.
-    // A client built against an earlier version is
-    // refused rather than silently misled.
-    assert_eq!(swoop_commands_abi_version(), 8);
-    for old in [3, 4, 5, 6, 7] {
+    // Version 9 adds the model-proposed press primitive, the press element
+    // operation and the label-changed fact. A client built against an
+    // earlier version is refused rather than silently misled.
+    assert_eq!(swoop_commands_abi_version(), 9);
+    for old in [3, 4, 5, 6, 7, 8] {
         config.abi_version = old;
         assert_eq!(
             // SAFETY: valid config and out pointers.
@@ -1763,4 +1773,216 @@ fn multi_step_goal_through_the_c_abi_reobserves_after_each_step() {
             )
         );
     }
+}
+
+// ----- Model-proposed press (version 9) -----------------------------------------------
+
+const PRESS_LABEL: &[u8] = b"Send";
+
+fn press_button(actions: u32, label_length: u32) -> SwoopCommandElement {
+    SwoopCommandElement {
+        id: 21,
+        parent_id: 0,
+        bounds: SwoopCommandRect {
+            x: 40.0,
+            y: 10.0,
+            width: 80.0,
+            height: 22.0,
+        },
+        role: 2,
+        actions,
+        flags: element_flag::ENABLED | element_flag::VISIBLE,
+        label_offset: 0,
+        label_length,
+        reserved: 0,
+    }
+}
+
+fn press_facts(sequence: u64, extra_flags: u32) -> SwoopCommandFacts {
+    SwoopCommandFacts {
+        element_id: 21,
+        observation_sequence: sequence,
+        geometry_revision: 1,
+        focused_element_id: 0,
+        bounds: press_button(0, 0).bounds,
+        scroll_position: 0.0,
+        selection_start: 0,
+        selection_length: 0,
+        role: 2,
+        actions: 1 | 16,
+        flags: element_flag::ENABLED | element_flag::VISIBLE | extra_flags,
+        reserved: 0,
+    }
+}
+
+impl Abi {
+    /// A goal with remote consent, answered by a window holding one button,
+    /// then the model's press of it. Returns the proposal's decision.
+    fn propose_press(&mut self, button: SwoopCommandElement) -> SwoopCommandDecision {
+        let selection = SwoopRemoteSelection {
+            connection_id: 5,
+            model_id: 6,
+            flags: SWOOP_CMD_REMOTE_AVAILABLE,
+            reserved: 0,
+        };
+        let mut d = SwoopCommandDecision::default();
+        // SAFETY: a live handle; every pointer comes from a reference.
+        unsafe {
+            assert_eq!(
+                swoop_commands_set_remote(self.h, &raw const selection, self.tick(), &raw mut d),
+                SWOOP_CMD_OK
+            );
+            assert_eq!(
+                swoop_commands_set_consent(
+                    self.h,
+                    5,
+                    6,
+                    SWOOP_CMD_CONSENT_TEXT,
+                    self.tick(),
+                    &raw mut d
+                ),
+                SWOOP_CMD_OK
+            );
+        }
+        let query = self.goal(b"send the message", 1);
+        let snapshot = SwoopCommandSnapshot {
+            request_id: query.request_id,
+            generation: query.generation,
+            observation_sequence: 5,
+            geometry_revision: 1,
+            focused_element_id: 0,
+            flags: SWOOP_CMD_SNAPSHOT_COMPLETE,
+            reserved: 0,
+        };
+        let mut d = query;
+        assert_eq!(
+            self.submit_elements(&snapshot, &[button], PRESS_LABEL, &mut d),
+            SWOOP_CMD_OK
+        );
+        self.propose(&d, kind::PRESS, field::ELEMENT)
+    }
+}
+
+#[test]
+fn model_press_through_the_c_abi_is_approved_once_and_ends_uncertain() {
+    let mut a = Abi::new();
+    let mut d = a.propose_press(press_button(1 | 16, 4));
+    assert_eq!(
+        (d.effect, d.action, d.element_id),
+        (Effect::ReadFacts as u32, ActionKind::Press as u32, 21)
+    );
+    assert_ne!(d.flags & flags::MODEL_PROPOSED, 0);
+    assert_eq!(
+        a.submit_facts(d.request_id, d.generation, &press_facts(6, 0), &[], &mut d),
+        SWOOP_CMD_OK
+    );
+    assert_eq!(
+        (d.effect, d.action),
+        (Effect::RequestApproval as u32, ActionKind::Press as u32)
+    );
+    // SAFETY: a live handle and an out pointer from a reference.
+    unsafe {
+        assert_eq!(
+            swoop_commands_approve(a.h, d.approval_id, 0, a.tick(), &raw mut d),
+            SWOOP_CMD_OK
+        );
+    }
+    assert_eq!(d.effect, Effect::PrepareDispatch as u32);
+    assert_eq!(
+        a.authorize(d.action_id, d.generation, &press_facts(7, 0), &[], &mut d),
+        SWOOP_CMD_OK
+    );
+    assert_eq!(
+        (d.effect, d.action),
+        (Effect::Perform as u32, ActionKind::Press as u32)
+    );
+    let action_id = d.action_id;
+    // SAFETY: a live handle and an out pointer from a reference.
+    unsafe {
+        assert_eq!(
+            swoop_commands_report_dispatch(a.h, action_id, 1, a.tick(), &raw mut d),
+            SWOOP_CMD_OK
+        );
+    }
+    assert_eq!(
+        (d.effect, d.reason, d.state),
+        (
+            Effect::Complete as u32,
+            Reason::Unverified as u32,
+            State::Ready as u32
+        )
+    );
+    assert_ne!(d.flags & flags::UNCERTAIN_EFFECT, 0);
+}
+
+#[test]
+fn press_through_the_c_abi_refuses_a_relabeled_target_and_bad_inputs() {
+    let mut a = Abi::new();
+    let mut d = a.propose_press(press_button(1 | 16, 4));
+    assert_eq!(
+        a.submit_facts(d.request_id, d.generation, &press_facts(6, 0), &[], &mut d),
+        SWOOP_CMD_OK
+    );
+    // SAFETY: a live handle and an out pointer from a reference.
+    unsafe {
+        assert_eq!(
+            swoop_commands_approve(a.h, d.approval_id, 0, a.tick(), &raw mut d),
+            SWOOP_CMD_OK
+        );
+    }
+    assert_eq!(
+        a.authorize(
+            d.action_id,
+            d.generation,
+            &press_facts(7, fact_flag::LABEL_CHANGED),
+            &[],
+            &mut d
+        ),
+        SWOOP_CMD_OK
+    );
+    assert_eq!(
+        (d.effect, d.reason),
+        (Effect::Explain as u32, Reason::TargetChanged as u32)
+    );
+
+    // An unlabeled button is never a press target.
+    let mut a = Abi::new();
+    let d = a.propose_press(press_button(1 | 16, 0));
+    assert_eq!(
+        (d.effect, d.reason),
+        (Effect::Explain as u32, Reason::ProposalRejected as u32)
+    );
+    // Nor is a button without the press operation.
+    let mut a = Abi::new();
+    let d = a.propose_press(press_button(1, 4));
+    assert_eq!(
+        (d.effect, d.reason),
+        (Effect::Explain as u32, Reason::ProposalRejected as u32)
+    );
+    // Operation bits beyond CONFIRM are still rejected at the boundary.
+    let mut a = Abi::new();
+    let mut d = SwoopCommandDecision::default();
+    let now = a.tick();
+    let text = "focus search";
+    // SAFETY: a live handle; every pointer comes from a reference or slice.
+    unsafe {
+        assert_eq!(
+            swoop_commands_submit_request(a.h, text.as_ptr(), text.len(), 1, now, &raw mut d),
+            SWOOP_CMD_OK
+        );
+    }
+    let snapshot = SwoopCommandSnapshot {
+        request_id: d.request_id,
+        generation: d.generation,
+        observation_sequence: 9,
+        geometry_revision: 1,
+        focused_element_id: 0,
+        flags: SWOOP_CMD_SNAPSHOT_COMPLETE,
+        reserved: 0,
+    };
+    let mut out = d;
+    assert_eq!(
+        a.submit_elements(&snapshot, &[press_button(1 | 64, 4)], PRESS_LABEL, &mut out),
+        SWOOP_CMD_ERR_INVALID_ARGUMENT
+    );
 }

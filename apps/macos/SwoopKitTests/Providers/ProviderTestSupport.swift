@@ -23,6 +23,10 @@ final class ManualProviderClock: ProviderClock {
 
     var sleeperCount: Int { state.withLock { $0.sleepers.count } }
 
+    func hasSleeper(until deadline: UInt64) -> Bool {
+        state.withLock { state in state.sleepers.values.contains { $0.deadline == deadline } }
+    }
+
     func sleep(until deadline: UInt64) async throws {
         let id = UUID()
         try await withTaskCancellationHandler {

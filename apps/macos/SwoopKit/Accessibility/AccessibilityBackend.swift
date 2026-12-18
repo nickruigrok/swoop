@@ -63,10 +63,14 @@ public enum NativeMutation: Sendable, Equatable {
     case setScrollBarValue(Double)
     /// Perform `AXShowMenu`.
     case showMenu
+    /// Perform `AXPress` on a plain button, once.
+    case press
     /// Perform `AXIncrement` on a scroll bar (one line down).
     case increment
     /// Perform `AXDecrement` on a scroll bar (one line up).
     case decrement
+    /// Perform `AXConfirm` on a field that lists it (submits the field).
+    case confirm
 }
 
 extension NativeMutation: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
@@ -77,8 +81,10 @@ extension NativeMutation: CustomStringConvertible, CustomDebugStringConvertible,
         case .replaceSelectedText(let text): "replaceSelectedText(\(text.utf8.count) bytes)"
         case .setScrollBarValue(let value): "setScrollBarValue(\(value))"
         case .showMenu: "showMenu"
+        case .press: "press"
         case .increment: "increment"
         case .decrement: "decrement"
+        case .confirm: "confirm"
         }
     }
 
@@ -145,6 +151,7 @@ enum AXName {
     static let modal = "AXModal"
 
     static let windowRole = "AXWindow"
+    static let buttonRole = "AXButton"
     static let sheetRole = "AXSheet"
     static let menuRole = "AXMenu"
     static let scrollBarRole = "AXScrollBar"
@@ -155,6 +162,8 @@ enum AXName {
     static let systemDialogSubrole = "AXSystemDialog"
 
     static let showMenuAction = "AXShowMenu"
+    static let pressAction = "AXPress"
     static let incrementAction = "AXIncrement"
     static let decrementAction = "AXDecrement"
+    static let confirmAction = "AXConfirm"
 }

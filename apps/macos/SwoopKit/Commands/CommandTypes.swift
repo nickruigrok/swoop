@@ -59,12 +59,17 @@ public enum CommandIntent: UInt32, Sendable, Hashable {
 }
 
 /// Native primitives (`SWOOP_CMD_ACTION_*`). There is no click, key, shortcut
-/// or coordinate primitive.
+/// or coordinate primitive: `press` is a button's own `AXPress`.
 public enum CommandAction: UInt32, Sendable, Hashable {
     case focus = 1
     case scroll = 2
     case openMenu = 3
     case insertText = 4
+    /// A model-proposed, approved press of one labeled button (ABI 9). Never
+    /// verified: the engine ends the task uncertain once it is submitted.
+    case press = 5
+    /// `AXConfirm` on the focused, non-secure field (ABI v9).
+    case confirmField = 6
 
     /// The facts verifying this primitive needs (and the dispatcher re-reads).
     var factsContent: AccessibilityFactsContent {
@@ -73,6 +78,8 @@ public enum CommandAction: UInt32, Sendable, Hashable {
         case .scroll: .scroll
         case .openMenu: .menuState
         case .insertText: [.value, .selection]
+        case .press: []
+        case .confirmField: .value
         }
     }
 }
@@ -203,8 +210,10 @@ public struct CommandDecisionFlags: OptionSet, Sendable, Hashable {
     public static let resumable = Self(rawValue: 32)
     public static let uncertainEffect = Self(rawValue: 64)
     static let hasBounds = Self(rawValue: 128)
+    public static let stepVerified = Self(rawValue: 256)
 
-    static let known = Self(rawValue: 255)
+    public static let partialElements = Self(rawValue: 512)
+    static let known = Self(rawValue: 1023)
 }
 
 /// One engine decision, decoded and range-checked.

@@ -27,6 +27,11 @@ pub mod kind {
     pub const CLARIFY: u32 = 6;
     pub const DONE: u32 = 7;
     pub const UNSUPPORTED: u32 = 8;
+    /// Press one labeled, actionable button (since ABI 9).
+    pub const PRESS: u32 = 9;
+    /// Submit the focused, non-secure single-line field through its own
+    /// confirm operation. Element only.
+    pub const CONFIRM_FIELD: u32 = 10;
 }
 
 /// Field presence bits. A field that is absent must be zero.
@@ -110,7 +115,8 @@ pub enum ProposalError {
     /// Missing, extra or non-zero absent fields.
     FieldCombination,
     UnknownElement,
-    /// Not visible, enabled and non-secure, or the role or operation does not fit.
+    /// Not visible, enabled and non-secure, or the role or operation does not
+    /// fit, or (to confirm a field) not the element with keyboard focus.
     IneligibleElement,
     InvalidDirection,
     InvalidTextReference,
@@ -159,7 +165,7 @@ pub fn validate(
                 return Err(ProposalError::FieldCombination);
             }
         }
-        kind::FOCUS | kind::OPEN_MENU => field::ELEMENT,
+        kind::FOCUS | kind::OPEN_MENU | kind::PRESS | kind::CONFIRM_FIELD => field::ELEMENT,
         kind::SCROLL => field::ELEMENT | field::DIRECTION,
         kind::INSERT_USER_TEXT => field::ELEMENT | field::TEXT,
         kind::CLARIFY | kind::DONE | kind::UNSUPPORTED => 0,
@@ -189,6 +195,8 @@ pub fn validate(
         kind::SCROLL => Some(ActionKind::Scroll),
         kind::OPEN_MENU => Some(ActionKind::OpenMenu),
         kind::INSERT_USER_TEXT => Some(ActionKind::InsertText),
+        kind::PRESS => Some(ActionKind::Press),
+        kind::CONFIRM_FIELD => Some(ActionKind::ConfirmField),
         kind::CLARIFY => return Ok(Proposal::Clarify),
         kind::DONE => return Ok(Proposal::Done),
         _ => return Ok(Proposal::Unsupported),
@@ -207,6 +215,13 @@ pub fn validate(
         };
     };
     if !kind.eligible_target(element) {
+        return Err(ProposalError::IneligibleElement);
+    }
+    // A field is only ever submitted where the user's caret already is: the
+    // proposal never moves focus to make a submission possible.
+    if kind == ActionKind::ConfirmField
+        && context.snapshot.and_then(|s| s.focused_element_id) != Some(element_id)
+    {
         return Err(ProposalError::IneligibleElement);
     }
     let direction = if kind == ActionKind::Scroll {

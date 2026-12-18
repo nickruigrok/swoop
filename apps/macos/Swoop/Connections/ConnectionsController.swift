@@ -193,6 +193,14 @@ final class ConnectionsController: ObservableObject {
         }
     }
 
+    /// Only read the selected account when entering a session. No token refresh.
+    func refreshSelectedPlan() async {
+        guard let connection = activeConnection, connection.kind == .chatGPTPlan else { return }
+        let summary = await accounts.planSummary(connection.id)
+        guard activeConnection?.id == connection.id, activities[connection.id]?.isTransition != true else { return }
+        planAccounts[connection.id] = summary
+    }
+
     func connection(_ id: ConnectionID) -> ProviderConnection? { connections.first { $0.id == id } }
 
     /// The connection of the stored selection, whether or not it is active.

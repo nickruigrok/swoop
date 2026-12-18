@@ -8,6 +8,21 @@ import Testing
 /// raced against the change that makes it stale at each await of the grant:
 /// before its turn on the remote queue, inside the coordinator, and between
 /// the coordinator and the engine.
+/// Lets the scripted provider receive the body and answer, then holds the
+/// answer until `held` opens, like a response still on its way back.
+private struct AnswerHeldAdapter: ProviderAdapter {
+    let provider: ScriptedProvider
+    let held: ProviderTestGate
+
+    func complete(body: Data) async throws(ProviderFailure) -> String {
+        let text = try await provider.complete(body: body)
+        await held.wait()
+        return text
+    }
+
+    func listModels() async throws(ProviderFailure) -> [ModelInfo] { try await provider.listModels() }
+}
+
 @Suite("Command consent and remote path")
 @MainActor
 struct CommandConsentTests {
@@ -354,6 +369,142 @@ struct CommandConsentTests {
         let bodies = await provider.receivedBodies.map { String(decoding: $0, as: UTF8.self) }
         #expect(bodies.count == 1)
         #expect(bodies[0].contains("where do I start"))
+    }
+
+    /// Takes the request over with a key press while none of the takeover's
+    /// signals reach the session. The monitor's stream keeps the newest 64
+    /// signals and hands the first one straight to a waiting reader: a panel
+    /// click takes that slot, the key's `.cancelled` and input are buffered
+    /// behind it, and 70 more keys (each a typing notice, since the cancelled
+    /// gate is idle) push both out. Only the gate knows.
+    private func takeOverWithDroppedSignals(_ h: CommandHarness) {
+        #expect(h.scene.gate.state.phase == .acting)
+        #expect(h.scene.gate.state.cancellation == nil)
+        h.physicalInput(process: AXFixtureScene.ownPID)
+        h.physicalInput(.key)
+        #expect(h.scene.gate.state.cancellation == .userInput)
+        for _ in 0..<70 { h.physicalInput(.key) }
+    }
+
+    /// The task was interrupted with nothing sent or shown, the coordinator
+    /// holds nothing, and consent (with its review choice) still stands: the
+    /// next request is sent, once, as usual.
+    private func expectTakenOverThenUsable(_ h: CommandHarness, _ assistant: HookedAssistant, _ provider: ScriptedProvider,
+                                           sent: Int, reviewText: Bool) async throws {
+        #expect(await eventually { h.session.status.state == .interrupted })
+        #expect(h.session.approval == nil)
+        #expect(h.session.highlight == nil)
+        #expect(h.session.status.modelExplanation == nil)
+        #expect(await provider.receivedBodies.count == sent)
+        #expect(await eventually { !h.session.remote.isBusy })
+        let state = await assistant.coordinator.state
+        #expect(state.pendingRequestID == nil, "nothing prepared for the taken-over task lingers")
+        #expect(state.inFlightRequestID == nil)
+        #expect(h.session.remote.consentsToText, "a takeover never withdraws consent")
+        #expect(h.session.remote.reviewsText == reviewText)
+
+        await h.submit("where do I start")
+        if reviewText {
+            h.session.approve(try #require(h.session.approval))
+            await h.session.settle()
+        }
+        #expect(await eventually { h.session.highlight != nil })
+        let bodies = await provider.receivedBodies.map { String(decoding: $0, as: UTF8.self) }
+        #expect(bodies.count == sent + 1)
+        #expect(bodies.last?.contains("where do I start") == true)
+    }
+
+    @Test("A takeover while a text payload is prepared sends nothing, even when typing overflows its signals",
+          arguments: [false, true])
+    func takeoverDuringPreparationWithDroppedSignals(reviewText: Bool) async throws {
+        let (h, assistant, provider) = try harness([.respond(ScriptedRemote.proposal("highlight", element: "e1"))])
+        await h.start()
+        await selectA(h)
+        try await h.grantConsent(reviewText: reviewText)
+        let held = assistant.pause(at: "prepare")
+        h.session.submit("help me")
+        #expect(await eventually { held.reached })
+        takeOverWithDroppedSignals(h)
+        held.release()
+        await h.session.settle()
+        #expect(assistant.calls("submit").isEmpty, "no provider send after the takeover")
+        try await expectTakenOverThenUsable(h, assistant, provider, sent: 0, reviewText: reviewText)
+    }
+
+    @Test("Takeover before a reviewed send runs discards the queued payload even if signals overflow")
+    func takeoverBeforeQueuedSend() async throws {
+        let (h, assistant, provider) = try harness([.respond(ScriptedRemote.proposal("highlight", element: "e1"))])
+        await h.start()
+        await selectA(h)
+        try await h.grantConsent(reviewText: true)
+        await h.submit("help me")
+        // Stay on the main actor until takeover so the queued send cannot run first.
+        h.session.approve(try #require(h.session.approval))
+        takeOverWithDroppedSignals(h)
+        await h.session.settle()
+        #expect(assistant.calls("submit").isEmpty)
+        try await expectTakenOverThenUsable(h, assistant, provider, sent: 0, reviewText: true)
+    }
+
+    @Test("A takeover while the provider adapter is resolved sends nothing, even when typing overflows its signals",
+          arguments: [false, true])
+    func takeoverDuringResolutionWithDroppedSignals(reviewText: Bool) async throws {
+        // The resolver (credential lookup, account checks) is held after the
+        // coordinator took the request: every check before it has passed.
+        let held = ProviderTestGate()
+        defer { held.open() }
+        let provider = ScriptedProvider(steps: [.respond(ScriptedRemote.proposal("highlight", element: "e1"))], repeatsLastStep: true)
+        let assistant = HookedAssistant(coordinator: ProviderCoordinator(adapter: { _ in
+            await held.wait()
+            return provider
+        }))
+        let h = try CommandHarness(assistant: assistant)
+        await h.start()
+        await selectA(h)
+        try await h.grantConsent(reviewText: reviewText)
+        // Not settled: the held send is still running.
+        h.session.submit("help me")
+        if reviewText {
+            #expect(await eventually { h.session.approval != nil })
+            h.session.approve(try #require(h.session.approval))
+        }
+        #expect(await eventually { held.arrivals == 1 })
+        #expect(assistant.calls("submit").count == 1)
+        takeOverWithDroppedSignals(h)
+        held.open()
+        await h.session.settle()
+        #expect(!held.expired)
+        try await expectTakenOverThenUsable(h, assistant, provider, sent: 0, reviewText: reviewText)
+    }
+
+    @Test("A response that arrives after a takeover is never accepted, even when typing overflowed its signals",
+          arguments: [ScriptedRemote.proposal("highlight", element: "e1", message: "Here"),
+                      ScriptedRemote.proposal("clarify", message: "Which one?"),
+                      ScriptedRemote.proposal("done", message: "Done")])
+    func lateResponseAfterTakeoverWithDroppedSignals(answer: String) async throws {
+        let provider = ScriptedProvider(steps: [.respond(answer), .respond(ScriptedRemote.proposal("highlight", element: "e1"))])
+        // Held after the provider received the bytes, past every send check:
+        // the answer comes back for work the user already took over.
+        let held = ProviderTestGate()
+        defer { held.open() }
+        let adapter = AnswerHeldAdapter(provider: provider, held: held)
+        let assistant = HookedAssistant(coordinator: ProviderCoordinator(adapter: { _ in adapter }))
+        let h = try CommandHarness(assistant: assistant)
+        await h.start()
+        await selectA(h)
+        try await h.grantConsent()
+        h.session.submit("help me")
+        #expect(await eventually { held.arrivals == 1 })
+        #expect(await provider.receivedBodies.count == 1)
+        takeOverWithDroppedSignals(h)
+        held.open()
+        await h.session.settle()
+        #expect(!held.expired)
+        #expect(await eventually { assistant.calls("submit").count == 1 })
+        let decisions = h.decisions.count
+        try await expectTakenOverThenUsable(h, assistant, provider, sent: 1, reviewText: false)
+        #expect(!h.decisions[..<decisions].contains { [.modelClarify, .modelDone, .located, .guideOnly].contains($0.reason) && !$0.isStale },
+                "the late answer was never taken up")
     }
 
     @Test("The active path: synthetic model, one submit, Guide only, nothing left behind")

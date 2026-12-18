@@ -138,6 +138,33 @@ enum PayloadImageWithholding: Equatable, Sendable {
             "Swoop couldn't capture this window, so no image was taken and nothing was sent."
         }
     }
+
+    /// For a model step that asked for an image under the window images
+    /// opt-in: no payload is sent if the image is unavailable.
+    var goalStepMessage: String {
+        let reason = switch self {
+        case .screenRecordingRequired: "Screen Recording is off for Swoop"
+        case .accessibilityEvidence: "Swoop couldn't read this whole window to rule out password fields"
+        case .privacy(.secureField): "this window shows a password field"
+        case .privacy(.secureInput): "a password is being entered"
+        case .privacy(.excludedApplication): "this app is excluded"
+        case .privacy(.unidentifiedApplication): "Swoop couldn't identify this app"
+        case .privacy(.unchecked): "Swoop couldn't check this window for password fields"
+        case .windowChanged: "the window changed while Swoop looked at it"
+        case .unavailable: "Swoop couldn't capture this window"
+        }
+        return "Nothing was sent for this step because \(reason)."
+    }
+
+    /// Turning on window images for model goals was refused.
+    var goalImagesMessage: String {
+        switch self {
+        case .screenRecordingRequired:
+            "Window images need Screen Recording for Swoop. Allow it, then turn images on again. Nothing was captured or sent."
+        default:
+            goalStepMessage
+        }
+    }
 }
 
 extension SessionImageSource {

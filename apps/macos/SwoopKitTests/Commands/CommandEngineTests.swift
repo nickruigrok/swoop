@@ -9,7 +9,7 @@ struct CommandEngineTests {
     @Test("The linked core speaks the command ABI this app was built for")
     func abiVersion() throws {
         #expect(CommandEngine.linkedABIVersion == CommandEngine.expectedABIVersion)
-        #expect(CommandEngine.expectedABIVersion == 8)
+        #expect(CommandEngine.expectedABIVersion == 9)
         _ = try CommandEngine()
     }
 
@@ -26,6 +26,9 @@ struct CommandEngineTests {
         #expect(CommandProviderFailure.missingCredentials.rawValue == UInt32(SWOOP_CMD_PROVIDER_MISSING_CREDENTIALS))
         #expect(AccessibilityRole.scrollArea.rawValue == UInt32(SWOOP_CMD_ROLE_SCROLL_AREA))
         #expect(AccessibilityActions.insertText.rawValue == UInt32(SWOOP_CMD_ACTIONS_INSERT_TEXT))
+        #expect(AccessibilityActions.press.rawValue == UInt32(SWOOP_CMD_ACTIONS_PRESS))
+        #expect(CommandAction.press.rawValue == UInt32(SWOOP_CMD_ACTION_PRESS))
+        #expect(CommandEngine.Proposal.Kind.press.rawValue == UInt32(SWOOP_CMD_PROPOSAL_PRESS))
         #expect(ObservedInputDestination.unknown.rawValue == UInt32(SWOOP_CMD_DESTINATION_UNKNOWN))
     }
 
@@ -175,6 +178,88 @@ struct CommandRemotePayloadTests {
         #expect(capped.allSatisfy { $0 == "é" })
     }
 
+    /// A real label: the zero-width joiners in the family emoji are format
+    /// characters, which Accessibility accepts and provider validation does not.
+    static let joinedLabel = "Family \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+
+    @Test("A label the provider would reject is left out, not altered; the request stays valid and its button can't be pressed")
+    func unusableLabels() throws {
+        #expect(AccessibilityClassifier.label(from: [Self.joinedLabel], maximumBytes: 512) == Self.joinedLabel,
+                "Accessibility can report this label")
+        let longest = String(repeating: "a", count: ProviderRequestLimits.elementLabelCharacters)
+        let tooLong = longest + "a"
+        let emoji = "Caf\u{E9} \u{2615}\u{FE0F}"
+        let elements: [UInt64: AccessibilityElement] = [
+            10: element(10, .button, Self.joinedLabel, [.focus, .press]),
+            11: element(11, .button, tooLong, [.press]),
+            12: element(12, .button, "   ", [.press]),
+            13: element(13, .button, "", [.press]),
+            14: element(14, .button, "Save", [.press]),
+            15: element(15, .button, longest, [.press]),
+            16: element(16, .textField, Self.joinedLabel, [.focus, .insertText]),
+            17: element(17, .button, emoji, [.press]),
+        ]
+        let payload = CommandRemotePayload(request: "press it", candidates: Array(10...17), elements: elements, image: nil,
+                                           mode: .act, focus: .element(16))
+        let described = payload.draft.elements
+        #expect(described.map(\.label) == [nil, nil, nil, nil, "Save", longest, nil, emoji])
+        #expect(described[0].actions == [.highlight, .focus], "no press for a label the model can't see")
+        #expect(described[1].actions == [.highlight] && described[2].actions == [.highlight] && described[3].actions == [.highlight])
+        #expect(described[4].actions.contains(.press) && described[5].actions.contains(.press) && described[7].actions.contains(.press))
+        #expect(described[6].actions == [.highlight, .insertUserText], "other operations are still offered")
+        #expect(payload.elementReferences.count == 8, "every candidate is still described")
+        #expect(Result { () throws(ProviderFailure) in try payload.draft.validate() }.failure == nil)
+
+        // The model cannot press the button it could not see named.
+        let request = ProviderRequest(id: ProviderRequestID(), generation: ProviderGeneration(1), draft: payload.draft)
+        for id in ["e1", "e2", "e3", "e4"] {
+            let press = ScriptedRemote.proposal("press", element: id)
+            #expect(Result { () throws(ProviderFailure) in try ProposalValidator.validate(press, for: request) }.failure
+                == .invalidResponse(.actionNotOffered), "\(id)")
+        }
+        let pressSave = try ProposalValidator.validate(ScriptedRemote.proposal("press", element: "e5"), for: request)
+        #expect(payload.proposal(for: pressSave, requestID: 1, generation: 1).elementReference == 5)
+    }
+
+    @Test("Provider validation of labels stays strict: nothing is normalized to fit")
+    func strictLabelValidation() {
+        func failure(_ label: String) -> ProviderFailure? {
+            let draft = ProviderRequestDraft(instruction: "x", elements: [ProposalElement(id: "e1", role: "button", label: label, actions: [])])
+            return Result { () throws(ProviderFailure) in try draft.validate() }.failure
+        }
+        #expect(failure(Self.joinedLabel) == .invalidRequest(.elements))
+        #expect(failure("a\u{0}b") == .invalidRequest(.elements))
+        #expect(failure(String(repeating: "a", count: ProviderRequestLimits.elementLabelCharacters + 1)) == .invalidRequest(.elements))
+        #expect(failure(String(repeating: "a", count: ProviderRequestLimits.elementLabelCharacters)) == nil)
+        #expect(!ProviderRequestDraft.isDescribableLabel(Self.joinedLabel))
+    }
+
+    @Test("Verified outcomes name only a described label and always fit the provider's rules")
+    func verifiedOutcomes() {
+        func outcome(_ action: CommandAction, _ element: AccessibilityElement?,
+                     direction: AccessibilityScrollDirection? = nil) -> String? {
+            CommandRemotePayload.verifiedOutcome(action, direction: direction, element: element)
+        }
+        #expect(outcome(.focus, element(1, .searchField, "Search", [.focus])) == #"focus searchField "Search": verified"#)
+        #expect(outcome(.focus, element(1, .textField, Self.joinedLabel, [.focus])) == "focus textField: verified")
+        #expect(outcome(.focus, element(1, .button, "   ", [.focus])) == "focus button: verified")
+        #expect(outcome(.focus, element(1, .textField, "Password", [.focus], secure: true)) == "focus textField: verified")
+        #expect(outcome(.scroll, element(1, .scrollArea, nil, [.scroll]), direction: .down) == "scroll down scrollArea: verified")
+        #expect(outcome(.focus, nil) == "focus other: verified")
+        let long = outcome(.openMenu, element(1, .menuButton, String(repeating: "a", count: 256), [.openMenu]))
+        #expect(long?.hasPrefix(#"openMenu menuButton "aaa"#) == true)
+        #expect((long?.count ?? .max) <= ProviderRequestLimits.priorOutcomeCharacters)
+
+        let outcomes = [
+            outcome(.focus, element(1, .textField, Self.joinedLabel, [.focus])),
+            outcome(.focus, element(1, .textField, String(repeating: "\u{200D}", count: 300), [.focus])),
+            long,
+        ].compactMap { $0 }
+        #expect(outcomes.count == 3)
+        let draft = ProviderRequestDraft(instruction: "x", priorOutcomes: outcomes)
+        #expect(Result { () throws(ProviderFailure) in try draft.validate() }.failure == nil)
+    }
+
     @Test("Provider failures map to the core's codes")
     func failures() {
         #expect(CommandRemotePayload.failureCode(.timedOut) == .timeout)
@@ -182,5 +267,61 @@ struct CommandRemotePayloadTests {
         #expect(CommandRemotePayload.failureCode(.notSignedIn) == .missingCredentials)
         #expect(CommandRemotePayload.failureCode(.invalidResponse(.unknownElement)) == .invalidResponse)
         #expect(CommandRemotePayload.failureCode(.superseded) == .cancelled)
+    }
+}
+
+@Suite("Submitting a field: bridge and payload")
+struct ConfirmFieldBridgeTests {
+    private func element(_ id: UInt64, _ role: AccessibilityRole, _ label: String, _ actions: AccessibilityActions,
+                         secure: Bool = false) -> AccessibilityElement {
+        AccessibilityElement(id: id, parentID: 0, role: role, actions: actions, isEnabled: true, isVisible: true, isSecure: secure,
+                             bounds: CGRect(x: 0, y: 0, width: 10, height: 10), label: label)
+    }
+
+    @Test("Swift tags match the header")
+    func tags() {
+        #expect(CommandAction.confirmField.rawValue == UInt32(SWOOP_CMD_ACTION_CONFIRM_FIELD))
+        #expect(AccessibilityActions.confirm.rawValue == UInt32(SWOOP_CMD_ACTIONS_CONFIRM))
+        #expect(CommandEngine.Proposal.Kind.confirmField.rawValue == UInt32(SWOOP_CMD_PROPOSAL_CONFIRM_FIELD))
+        #expect(CommandAction.confirmField.factsContent == .value)
+        #expect(AccessibilityFactsContent.needed(for: .confirmField) == .value)
+        #expect(NativePrimitive.confirmField.requiredAction == .confirm)
+        #expect(ProposalSchema.kinds.contains("confirmField"))
+    }
+
+    @Test("Submission is offered only for the focused, non-secure single-line field that lists it")
+    func offered() {
+        let elements: [UInt64: AccessibilityElement] = [
+            10: element(10, .textField, "Message", [.focus, .insertText, .confirm]),
+            11: element(11, .searchField, "Search", [.focus, .confirm]),
+            12: element(12, .textArea, "Notes", [.focus, .insertText, .confirm]),
+            13: element(13, .textField, "Password", [.focus, .confirm], secure: true),
+            14: element(14, .textField, "Name", [.focus, .insertText]),
+        ]
+        func offered(focus: UInt64?) -> [Set<ProposalElementAction>] {
+            CommandRemotePayload(request: "send it", candidates: [10, 11, 12, 13, 14], elements: elements, image: nil,
+                                 focus: focus.map(AccessibilityFocus.element) ?? .unknown).draft.elements.map(\.actions)
+        }
+        #expect(offered(focus: 10)[0] == [.highlight, .focus, .insertUserText, .confirmField])
+        #expect(offered(focus: 10)[1...].allSatisfy { !$0.contains(.confirmField) })
+        #expect(offered(focus: 11)[1].contains(.confirmField))
+        #expect(offered(focus: nil).allSatisfy { !$0.contains(.confirmField) })
+        #expect(!offered(focus: 12)[2].contains(.confirmField), "a text area")
+        #expect(offered(focus: 13)[3] == [.highlight], "a secure field")
+        #expect(!offered(focus: 14)[4].contains(.confirmField), "not listed")
+    }
+
+    @Test("A submission proposal maps to the core kind with only its element")
+    func mapping() {
+        let elements: [UInt64: AccessibilityElement] = [10: element(10, .textField, "Message", [.focus, .confirm])]
+        let payload = CommandRemotePayload(request: "send it", candidates: [10], elements: elements, image: nil, focus: .element(10))
+        func mapped(_ id: String) -> CommandEngine.Proposal {
+            payload.proposal(for: ProviderProposal(requestID: ProviderRequestID(), generation: ProviderGeneration(1),
+                                                   action: .confirmField(elementID: id), explanation: ""), requestID: 3, generation: 4)
+        }
+        let p = mapped("e1")
+        #expect(p.kind == .confirmField && p.elementReference == 1)
+        #expect(p.text == nil && p.direction == nil && p.rect == nil)
+        #expect(mapped("e9").elementReference == UInt32.max, "an unknown element stays unknown for the core to reject")
     }
 }

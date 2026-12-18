@@ -291,8 +291,27 @@ private struct ConnectionSection: View {
             TextField("Or enter an exact model ID", text: $manualModel)
                 .onSubmit(useManualModel)
                 .disabled(inTransition || !networkAllowed)
+            Button("Test…") {
+                if let candidate = ModelID(manualModel.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    manualError = nil
+                    testingModel = ModelTest(model: candidate)
+                } else {
+                    manualError = "Enter a valid model ID."
+                }
+            }
+            .disabled(manualModel.trimmingCharacters(in: .whitespaces).isEmpty || activity != nil || !networkAllowed)
             Button("Use", action: useManualModel)
                 .disabled(manualModel.trimmingCharacters(in: .whitespaces).isEmpty || activity != nil || !networkAllowed)
+        }
+        let alternatives = models.filter { !isActive || $0 != controller.activeSelection?.modelID }
+        if !alternatives.isEmpty {
+            Menu("Test without switching…") {
+                ForEach(alternatives, id: \.self) { model in
+                    Button(modelLabel(model)) { testingModel = ModelTest(model: model) }
+                }
+            }
+            .fixedSize()
+            .disabled(activity != nil || !networkAllowed)
         }
         if let manualError {
             Text(manualError).font(.caption).foregroundStyle(.red)

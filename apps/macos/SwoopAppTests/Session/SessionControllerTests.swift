@@ -414,12 +414,14 @@ struct SessionCapabilityTests {
         let exemption = TalkShortcutExemption()
         let key = ObservedInput(kind: .key, destination: .target, provenance: .physical, isRelease: false, uptimeNanoseconds: 1)
         let click = ObservedInput(kind: .pointerButton, destination: .target, provenance: .physical, isRelease: false, uptimeNanoseconds: 1)
-        exemption.setShortcut(TalkShortcut(keyCode: 0x31, modifiers: [.option]))
+        let shortcut = TalkShortcut(keyCode: 0x28, modifiers: [.control, .option]) // ⌃⌥K
+        #expect(shortcut.isValid)
+        exemption.setShortcut(shortcut)
         #expect(!exemption.isExempt(key), "an unrelated key press still cancels")
         #expect(!exemption.isExempt(click))
-        #expect(exemption.matches(0x31, modifiers: [.option]))
-        #expect(!exemption.matches(0x31, modifiers: [.option, .shift]))
-        #expect(!exemption.matches(0x00, modifiers: [.option]))
+        #expect(exemption.matches(0x28, modifiers: [.control, .option]))
+        #expect(!exemption.matches(0x28, modifiers: [.control, .option, .shift]))
+        #expect(!exemption.matches(0x00, modifiers: [.control, .option]))
     }
 }
 

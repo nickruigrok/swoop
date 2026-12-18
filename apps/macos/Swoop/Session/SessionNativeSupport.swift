@@ -14,7 +14,8 @@ import SwoopKit
 ///   auto-repeat), while it is registered: the talk shortcut lifecycle never
 ///   interrupts. ``matches(_:modifiers:)`` is the event tap's key filter.
 /// * Letting go of Fn, only while the registered shortcut is a function key
-///   (typed with Fn held on many keyboards). Fn is otherwise an ordinary key.
+///   (typed with Fn held on many keyboards): the event tap then reports it as
+///   a release. Fn going down is never exempt. Fn is otherwise an ordinary key.
 ///
 /// `matches` and `isExempt` run on the input observer's thread; the shortcut
 /// is set on the main actor. Nothing but the registered shortcut is kept.
@@ -27,7 +28,7 @@ final class TalkShortcutExemption: Sendable {
     func setShortcut(_ value: TalkShortcut?) { shortcut.withLock { $0 = value } }
 
     /// The event tap's key filter: the registered combination exactly, or
-    /// Fn's release while the registered shortcut is a function key.
+    /// Fn (going down or let go) while the registered shortcut is a function key.
     @Sendable func matches(_ keyCode: UInt16, modifiers: TalkShortcut.Modifiers) -> Bool {
         shortcut.withLock { shortcut in
             guard let shortcut else { return false }

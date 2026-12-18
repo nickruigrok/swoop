@@ -59,6 +59,9 @@ pub struct Facts {
     pub scroll: Option<ScrollFacts>,
     /// Menu open state, when readable.
     pub menu_open: Option<bool>,
+    /// The element's approved label no longer matches the label in the
+    /// snapshot the action was planned (and shown for approval) from.
+    pub label_changed: bool,
 }
 
 impl fmt::Debug for Facts {
@@ -77,6 +80,7 @@ impl fmt::Debug for Facts {
             .field("selection", &self.selection)
             .field("scroll", &self.scroll)
             .field("menu_open", &self.menu_open)
+            .field("label_changed", &self.label_changed)
             .finish_non_exhaustive()
     }
 }
@@ -224,6 +228,9 @@ pub fn check(
             Some(true) => Check::Verified,
             _ => Check::Pending,
         },
+        // No fact proves what a press did (see `has_observable_effect`):
+        // evidence never verifies it. The session stops before asking.
+        ActionKind::Press => Check::Pending,
         ActionKind::InsertText => {
             let (Some(text), Some(pre), Some(selection), Some(post)) = (
                 text,
@@ -239,5 +246,29 @@ pub fn check(
                 _ => Check::Failed(Failure::Mismatch),
             }
         }
+        ActionKind::ConfirmField => check_confirm(target, before, after),
+    }
+}
+
+/// What submitting a field may prove. The effect of `AXConfirm` belongs to
+/// the application, so only an observable response of the field itself
+/// counts: its value changed (cleared or committed), focus left it for
+/// another element, it was hidden, or a dialog or sheet now blocks it. A
+/// successful return code, unchanged facts or unknown focus prove nothing:
+/// the check waits and the task ends "couldn't verify" at the deadline. The
+/// submission is never repeated either way.
+fn check_confirm(target: u64, before: &Facts, after: &Facts) -> Check {
+    let value_changed = matches!(
+        (before.value.as_deref(), after.value.as_deref()),
+        (Some(pre), Some(post)) if pre != post
+    );
+    let focus_left = matches!(after.focused_element_id, Some(id) if id != target)
+        && before.focused_element_id == Some(target);
+    let hidden = before.visible && !after.visible;
+    let blocked = !before.blocked && after.blocked;
+    if value_changed || focus_left || hidden || blocked {
+        Check::Verified
+    } else {
+        Check::Pending
     }
 }

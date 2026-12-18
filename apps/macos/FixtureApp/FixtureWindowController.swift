@@ -238,7 +238,11 @@ final class CustomSurfaceView: NSView {
         didSet { rebuildAccessibilityElements() }
     }
 
-    private var elements: [NSAccessibilityElement] = []
+    private var elements: [SurfaceTileElement] = []
+
+    /// Presses received through Accessibility, by tile index. Pressing a tile
+    /// has no other effect.
+    private(set) var tilePresses: [Int] = []
 
     override var isFlipped: Bool { true }
 
@@ -259,11 +263,11 @@ final class CustomSurfaceView: NSView {
     }
 
     /// The tiles as exposed to Accessibility.
-    var tileElements: [NSAccessibilityElement] { elements }
+    var tileElements: [SurfaceTileElement] { elements }
 
     private func rebuildAccessibilityElements() {
-        elements = FixtureLayout.surfaceTiles.map { tile in
-            let element = NSAccessibilityElement()
+        elements = FixtureLayout.surfaceTiles.enumerated().map { index, tile in
+            let element = SurfaceTileElement(index: index) { [weak self] pressed in self?.tilePresses.append(pressed) }
             element.setAccessibilityRole(.button)
             element.setAccessibilityParent(self)
             // AX parent space is bottom-up even though this view draws top-down.
@@ -292,5 +296,33 @@ final class CustomSurfaceView: NSView {
                 image.draw(in: tile.frame.insetBy(dx: 30, dy: 30), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             }
         }
+    }
+}
+
+/// One icon tile of the custom surface: an Accessibility-only button.
+///
+/// `NSAccessibilityButton` requires a press. A plain `NSAccessibilityElement`
+/// only inherits the base press, which forwards to legacy action methods the
+/// class does not implement, and with the button role and no override its
+/// `AXUIElementCopyActionNames` fails with `kAXErrorFailure`. Swoop fails
+/// closed on that error: the tile is not described, the window never reads
+/// as complete and the Settings tile is never seen. Overriding the press
+/// makes the tile list `AXPress` like any other button.
+@MainActor
+final class SurfaceTileElement: NSAccessibilityElement {
+    nonisolated let index: Int
+    private nonisolated let onPress: @MainActor @Sendable (Int) -> Void
+
+    init(index: Int, onPress: @escaping @MainActor @Sendable (Int) -> Void) {
+        self.index = index
+        self.onPress = onPress
+        super.init()
+    }
+
+    /// AppKit delivers Accessibility actions on the main thread.
+    override nonisolated func accessibilityPerformPress() -> Bool {
+        let onPress = onPress, index = index
+        MainActor.assumeIsolated { onPress(index) }
+        return true
     }
 }

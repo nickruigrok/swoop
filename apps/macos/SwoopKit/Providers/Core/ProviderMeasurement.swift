@@ -45,6 +45,13 @@ public struct ProviderTokenUsage: Hashable, Sendable {
     }
 }
 
+/// A synchronous check of the caller's own state at the send boundary: nil
+/// while the request may still leave, otherwise why it must not. It is asked
+/// with no lock held and must not block or suspend. A session uses it to ask
+/// its ``DispatchGate`` whether the task that prepared the payload was taken
+/// over (or superseded) meanwhile, without waiting for any notification.
+public typealias ProviderSendAdmission = @Sendable () -> ProviderFailure?
+
 /// What one transfer reported, as monotonic nanoseconds of the observer's
 /// clock. Only events the transport or provider actually reported; a field
 /// is `nil` when the transport cannot observe it.
@@ -74,6 +81,8 @@ public final class ProviderTransferObserver: Sendable {
         /// Monotonic instants after which the request must not be sent.
         var approvalExpires: UInt64?
         var deadline: UInt64?
+        /// The caller's own check, asked last.
+        var admission: ProviderSendAdmission?
     }
 
     private let clock: any ProviderClock
@@ -97,24 +106,33 @@ public final class ProviderTransferObserver: Sendable {
 
     /// Limits when the transfer may still start: not at or after
     /// `approvalExpires` (the prepared payload's approval window) and not at
-    /// or after `deadline` (the request deadline). Set by the coordinator.
-    func limitSend(approvalExpires: UInt64, deadline: UInt64) {
+    /// or after `deadline` (the request deadline), and not once `admission`
+    /// refuses. Set by the coordinator.
+    func limitSend(approvalExpires: UInt64, deadline: UInt64, admission: ProviderSendAdmission? = nil) {
         state.withLock { state in
             state.approvalExpires = approvalExpires
             state.deadline = deadline
+            state.admission = admission
         }
     }
 
-    /// Called by an adapter immediately before the request leaves, after any
-    /// credential lookup. Throws `.cancelled` once the transfer was sealed
-    /// (its result is no longer awaited), `.timedOut` at or after the
-    /// deadline and `.superseded` at or after the approval's expiry.
+    /// Called immediately before the request leaves, after any credential
+    /// lookup: by the coordinator before it hands the body to the adapter, by
+    /// an adapter after its credential lookup and by the transport right
+    /// before the HTTP stack gets the request. Throws `.cancelled` once the
+    /// transfer was sealed (its result is no longer awaited), `.timedOut` at
+    /// or after the deadline, `.superseded` at or after the approval's expiry
+    /// and the admission's own failure when it refuses (checked synchronously
+    /// on every call, so a takeover is seen even if nobody was told).
     public func admitSend() throws(ProviderFailure) {
         let now = clock.now()
-        let (sealed, expires, deadline) = state.withLock { ($0.sealed, $0.approvalExpires, $0.deadline) }
+        let (sealed, expires, deadline, admission) = state.withLock {
+            ($0.sealed, $0.approvalExpires, $0.deadline, $0.admission)
+        }
         if sealed { throw .cancelled }
         if let deadline, now >= deadline { throw .timedOut }
         if let expires, now >= expires { throw .superseded }
+        if let refusal = admission?() { throw refusal }
     }
 
     public func markRequestStarted() {

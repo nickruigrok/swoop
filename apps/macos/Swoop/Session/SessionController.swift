@@ -40,7 +40,15 @@ final class SessionController: ObservableObject {
         /// The image source's ledger: why an image was withheld, for the panel.
         var imageLedger: PayloadImageLedger?
         var clock: any CommandClock = SystemCommandClock()
-        var configuration = CommandEngine.Configuration()
+        var configuration: CommandEngine.Configuration = {
+            var configuration = CommandEngine.Configuration()
+            // Eight actions, a fresh observation after each, and a final answer.
+            configuration.maximumModelRequests = 9
+            configuration.maximumResolutions = 12
+            configuration.providerTimeout = 30_000_000_000
+            configuration.taskBudget = 90_000_000_000
+            return configuration
+        }()
         /// Fresh window-server metadata for the selected window. Never prompts.
         /// Production reads it off the main thread.
         var lookupWindow: @MainActor (CGWindowID) async -> WindowDescriptor?
@@ -104,6 +112,7 @@ final class SessionController: ObservableObject {
     @Published private(set) var act: ActAvailability = .missing(.semanticAccess, .permissionRequired)
     @Published private(set) var consentPrompt: ConsentPrompt?
     @Published private(set) var modelFirst = false
+    private var interpretationChosen = false
     @Published private var grantingConsent = false
 
     /// A local-first grant must never silently expand to cover every request.
@@ -115,7 +124,9 @@ final class SessionController: ObservableObject {
     }
 
     func setModelFirst(_ enabled: Bool) {
-        guard canChangeInterpretation, enabled != modelFirst else { return }
+        guard canChangeInterpretation else { return }
+        interpretationChosen = true
+        guard enabled != modelFirst else { return }
         endInteraction()
         modelFirst = enabled
     }
@@ -137,6 +148,8 @@ final class SessionController: ObservableObject {
     /// Why the image for the current request was withheld, if it was. Holds
     /// only while the engine is still in the generation it was requested in.
     @Published private(set) var imageWithheld: PayloadImageLedger.Withheld?
+    /// The window images opt-in is being changed (see ``setGoalImages(_:)``).
+    @Published private(set) var changingGoalImages = false
     /// The engine's highlight while the overlay can place it: the window is
     /// on screen and the scope holds its current frame. Once placement is
     /// lost it stays hidden until the engine publishes a highlight again.
@@ -163,9 +176,25 @@ final class SessionController: ObservableObject {
     /// to it, and its interaction. Only that answer may offer the consent
     /// card, once, and only while the interaction is current.
     private var consentCandidate: (request: String, interaction: UInt64)?
+    func syncConversation(_ conversation: VoiceConversationController, choosingTarget: Bool, responseID: UInt64) {
+        guard let command, !shutDown else { return }
+        self.conversation = conversation
+        // Before hands-free starts, so typing counts from its start.
+        conversation.typingSource = self
+        if choosingTarget || command.status.state == .interrupted { conversation.stop(.interrupted) }
+        conversation.update(VoiceConversationSession(
+            status: command.status, hasApproval: command.approval != nil,
+            blocked: choosingTarget || blocksConversation, responseID: responseID))
+    }
+
+    var blocksConversation: Bool {
+        starting || shutDown || isReturningFocus || grantingConsent || changingGoalImages
+            || consentPrompt != nil || pendingConsent != nil || command?.hasQueuedAction == true
+    }
+
     /// A consent card that waits for the offer to be re-issued (a provider
     /// change is still running), bound to its interaction.
-    private var pendingConsent: (request: String, interaction: UInt64, purpose: ConsentPrompt.Purpose)?
+    @Published private var pendingConsent: (request: String, interaction: UInt64, purpose: ConsentPrompt.Purpose)?
     private var pollTask: Task<Void, Never>?
     private var remoteTail: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
@@ -179,6 +208,16 @@ final class SessionController: ObservableObject {
     /// Set while Swoop itself ends an earlier press's listening, so the new
     /// press's audio is not cancelled with it.
     private var endingStaleListening = false
+    /// The hands-free conversation last synced, so a takeover during a focus
+    /// hand-back can end it at once, before the session is ready again.
+    private weak var conversation: VoiceConversationController?
+    /// The hands-free press and the gate's ``DispatchGate/State/typingRevision``
+    /// when its conversation explicitly started. A key press observed after
+    /// that, in any app and at any point of the conversation (listening,
+    /// working, reading aloud, between turns), ends hands-free and discards
+    /// that press's transcript, even one that arrives late. Never set for the
+    /// hold button or talk shortcut.
+    private var handsFreeTyping: (press: UInt64, revision: UInt64)?
     /// Only the latest start may end the session or report its outcome.
     private var startToken: UInt64 = 0
     private var refreshingAccess = false
@@ -358,11 +397,18 @@ final class SessionController: ObservableObject {
     /// speech never reaches the engine; only listening, release and the
     /// final outcome do.
     func voicePhaseChanged(from old: PushToTalkPhase, to new: PushToTalkPhase) {
-        if case (.idle, .listening) = (old, new) {
+        if case (.idle, .listening(let trigger)) = (old, new) {
             // A new press supersedes everything waiting, including an earlier
             // press's transcript still waiting for the focus hand-back.
             voicePress &+= 1
             endInteraction()
+            // Typing is watched for hands-free turns only: push to talk keeps
+            // its transcript whatever is typed meanwhile. A hands-free turn
+            // counts from the conversation's start, not from this press.
+            handsFreeTyping = trigger == .conversation
+                ? (voicePress, conversation?.typingCountAtStart(of: self) ?? observedTypingCount) : nil
+        } else if case .listening(let trigger) = new, trigger != .conversation {
+            handsFreeTyping = nil
         }
         guard let command, command.status.isActive else { return }
         switch (old, new) {
@@ -410,6 +456,14 @@ final class SessionController: ObservableObject {
             notice = "Swoop wasn't listening when the spoken request finished, so it was discarded. Nothing was done."
             return
         }
+        // Typed over: the notice may not have arrived yet, the gate counted it.
+        guard !typedDuringHandsFree(press) else {
+            endInteraction()
+            conversation?.stop(.typed)
+            command.cancelListening()
+            notice = "You typed while hands-free was on, so the spoken request was discarded. Nothing was done."
+            return
+        }
         let id = beginInteraction()
         let mode = command.status.mode
         lastRequest = transcript.text
@@ -426,6 +480,40 @@ final class SessionController: ObservableObject {
             notice = "The spoken request was cancelled before it could be used. Nothing was done."
         }
     }
+
+    /// A key press was observed while no task was active
+    /// (``CommandSession/onTyping``). Ends hands-free in any phase: a
+    /// listening turn's transcript is discarded, a response being read aloud
+    /// stops, and the microphone never reopens until the user starts
+    /// hands-free again. A request already handed over keeps running. The
+    /// conversation also checks the count itself, so a dropped or late notice
+    /// still stops it before the microphone opens.
+    /// Push to talk, the talk shortcut and Swoop's own panel are unaffected:
+    /// their keys are exempt or never watched.
+    func typingObserved() {
+        guard !shutDown, let conversation, conversation.phase.isOn, conversation.typingSource === self,
+              conversation.typedSinceStart else { return }
+        conversation.stop(.typed)
+    }
+
+    /// Whether a key press was observed since the conversation of hands-free `press` started.
+    private func typedDuringHandsFree(_ press: UInt64) -> Bool {
+        guard let watch = handsFreeTyping, watch.press == press else { return false }
+        return observedTypingCount != watch.revision
+    }
+
+    /// Whether typing outside Swoop's panel can stop hands-free now: only
+    /// while input observation runs (Input Monitoring granted). Otherwise
+    /// only typing in the panel's request field does.
+    var typingStopsHandsFree: Bool { dependencies.takeover?.isReliable == true }
+
+    /// ``VoiceConversationTypingSource``: the gate's count of non-exempt key
+    /// presses (only that a key went down), read without any new observation.
+    var observedTypingCount: UInt64 { dependencies.gate.state.typingRevision }
+
+    /// ``VoiceConversationTypingSource``: the count at an explicit
+    /// hands-free start, forgetting a modifier held from before it.
+    func typingCountForExplicitStart() -> UInt64 { dependencies.gate.typingRevisionForExplicitStart() }
 
     /// Escape in the panel: declines a consent card, or cancels the voice
     /// draft, an approval or running work. Returns false when there is
@@ -520,6 +608,7 @@ final class SessionController: ObservableObject {
         }
         let gate = dependencies.gate
         guard let watch = gate.beginHandBack() else {
+            conversation?.stop(.interrupted)
             notice = "Swoop can't detect the mouse and keyboard right now, so nothing was done. Try again."
             return false
         }
@@ -527,7 +616,12 @@ final class SessionController: ObservableObject {
         let ready = isCurrent(id, mode: mode) && handBack == .ready && gate.handBackIsClear(watch)
         if ready { perform() }
         let clear = gate.endHandBack(watch)
-        guard id == interaction, !shutDown else { return false }
+        guard !shutDown else { return false }
+        // Taken over (input or lost observation), even if the interaction
+        // ended meanwhile: hands-free stops before anything can make the
+        // session ready again, so it never reopens the microphone or reads aloud.
+        if !clear { conversation?.stop(.interrupted) }
+        guard id == interaction else { return false }
         guard clear else {
             if ready { command?.escape() }
             notice = "You used the mouse or keyboard while Swoop was switching back to \(target.applicationName), so nothing was done."
@@ -625,7 +719,7 @@ final class SessionController: ObservableObject {
         defer { grantingConsent = false }
         // The visual card grants exactly one thing: images, which also need
         // Screen Recording now. Without both the card stays and nothing is granted.
-        if prompt.purpose == .visualFallback {
+        if prompt.purpose == .visualFallback || (allowingImages && prompt.imagesAvailable) {
             refreshCapabilities()
             guard allowingImages, prompt.imagesAvailable else { return }
             guard visualCapture == .available else {
@@ -668,9 +762,79 @@ final class SessionController: ObservableObject {
 
     /// Keep Local: nothing is sent and no consent is recorded.
     func declineConsent() {
-        guard consentPrompt != nil else { return }
+        guard let prompt = consentPrompt else { return }
         consentPrompt = nil
-        notice = "Kept local. Nothing was sent."
+        if prompt.modelFirst {
+            setModelFirst(false)
+            notice = "Nothing was sent. Local commands are on. Submit again to try locally."
+        } else {
+            notice = "Kept local. Nothing was sent."
+        }
+    }
+
+    // MARK: Window images for model goals
+
+    /// Whether every model step of this session asks for one fresh image of
+    /// the selected window: model interpretation is on and image consent was
+    /// granted (on the consent card or with ``setGoalImages(_:)``). Each
+    /// image is still captured for its own step, checked for privacy and
+    /// shown for approval before it is sent.
+    var goalImagesEnabled: Bool {
+        guard let command else { return false }
+        return modelFirst && command.remote.consentsToText && command.remote.consentsToImages
+    }
+
+    /// The window images opt-in can be changed now: model interpretation
+    /// with remote help allowed and a model verified for images. Turning it
+    /// off is always possible then (it cancels any image work); turning it
+    /// on also needs nothing in progress that the change would alter.
+    var canChangeGoalImages: Bool {
+        guard let command, let offer = command.remote.consentOffer, modelFirst, command.remote.consentsToText,
+              offer.imagesAvailable, !shutDown, !grantingConsent, !changingGoalImages else { return false }
+        if goalImagesEnabled { return true }
+        let state = command.status.state
+        return (state == .ready || state == .interrupted) && !command.hasQueuedAction && !isReturningFocus && consentPrompt == nil
+    }
+
+    /// The explicit, per-session opt-in (or opt-out) to window images for
+    /// model goals after remote help was allowed text-only. Turning it on
+    /// needs Screen Recording now; without it nothing changes and the panel
+    /// says why. Binds exactly the current offer (window, connection, model)
+    /// and keeps the text review choice. Turning it off withdraws image
+    /// consent at once: a capture in progress is cancelled and nothing it
+    /// took is used. Never captures or sends anything by itself.
+    func setGoalImages(_ enabled: Bool) async {
+        guard let command, enabled != goalImagesEnabled, canChangeGoalImages, let offer = command.remote.consentOffer else { return }
+        if enabled {
+            if let refusal = dependencies.privacy?.remoteRefusal {
+                notice = PayloadImageWithholding.privacy(refusal).message
+                return
+            }
+            refreshCapabilities()
+            guard readVisualCapture() == .available else {
+                notice = PayloadImageWithholding.screenRecordingRequired.goalImagesMessage
+                return
+            }
+        }
+        changingGoalImages = true
+        defer { changingGoalImages = false }
+        endInteraction()
+        do throws(ProviderFailure) {
+            try await command.grantConsent(offer, allowingImages: enabled, reviewingText: command.remote.reviewsText)
+        } catch {
+            guard enabled else {
+                // Fail closed: images must stop even if the narrower change failed.
+                await command.revokeConsent()
+                notice = "Window images couldn't be turned off on their own, so remote help was withdrawn for this session. Nothing more is sent."
+                return
+            }
+            notice = "Window images were not turned on: \(error.userMessage) Nothing was captured or sent."
+            return
+        }
+        guard !shutDown else { return }
+        notice = enabled
+            ? "Each model step now asks for a fresh image of this window. You approve every image before it is sent."
+            : "Window images are off. Model steps send text only."
     }
 
     /// Withdraws remote help for this session. Pending remote work is cancelled.
@@ -780,6 +944,7 @@ final class SessionController: ObservableObject {
     private func observe() {
         guard let command else { return }
         command.onDecision = { [weak self] decision in self?.decided(decision) }
+        command.onTyping = { [weak self] in self?.typingObserved() }
         command.onCancelAudio = { [weak self] in
             guard let self, !self.endingStaleListening else { return }
             self.onCancelAudio?()
@@ -838,6 +1003,10 @@ final class SessionController: ObservableObject {
             return
         }
         refreshAct()
+        if status.state == .ready {
+            // @Published delivers the new value before updating the property.
+            Task { [weak self] in self?.updateInterpretationDefault() }
+        }
     }
 
     /// The engine's answer to the request just submitted, as one whole
@@ -952,6 +1121,8 @@ final class SessionController: ObservableObject {
     private func imageWasWithheld(_ withheld: PayloadImageLedger.Withheld) {
         guard !shutDown, command?.status.generation == withheld.generation else { return }
         imageWithheld = withheld
+        // Image-enabled goals stop rather than silently switching to text.
+        if goalImagesEnabled { notice = withheld.reason.goalStepMessage }
     }
 
     private static let answers: Set<CommandEffect> = [
@@ -1056,9 +1227,18 @@ final class SessionController: ObservableObject {
         let signedIn = connection.map { !isSigningOut($0.id, connections: connections) && Self.isSignedIn($0, connections: connections) }
             ?? false
         await command.selectModel(connection, selection, signedIn: signedIn)
+        // Choose the default only between interactions. A previously granted
+        // local-first scope never expands to cover every request.
         if let prompt = consentPrompt, command.remote.selection?.binds(prompt.selection) != true || !command.remote.isAvailable {
             consentPrompt = nil
         }
+        updateInterpretationDefault()
+    }
+
+    private func updateInterpretationDefault() {
+        guard !interpretationChosen, canChangeInterpretation, let command,
+              modelFirst != command.remote.isAvailable else { return }
+        modelFirst = command.remote.isAvailable
     }
 
     /// Signed out from this session's view until the account summary seen at
@@ -1074,11 +1254,10 @@ final class SessionController: ObservableObject {
 
     /// API key and scripted connections hold a credential while they exist.
     /// A plan connection is usable when signed in with plan usage granted;
-    /// before settings have read the Keychain this is unknown, and the
-    /// provider reports a missing credential explicitly if it is absent.
+    /// an unchecked account cannot be offered for remote work.
     static func isSignedIn(_ connection: ProviderConnection, connections: ConnectionsController) -> Bool {
         guard connection.kind == .chatGPTPlan else { return true }
-        guard let summary = connections.planAccounts[connection.id] else { return true }
+        guard let summary = connections.planAccounts[connection.id] else { return false }
         return summary.isSignedIn && summary.planUsageEnabled
     }
 
@@ -1100,3 +1279,5 @@ extension CommandStatus {
         state == .interrupted && canResume && !effectUncertain
     }
 }
+
+extension SessionController: VoiceConversationTypingSource {}

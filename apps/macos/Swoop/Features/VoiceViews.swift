@@ -2,17 +2,19 @@ import AppKit
 import SwiftUI
 import SwoopKit
 
-/// The panel's request entry: typed field, hold-to-talk, microphone
-/// indicator, live caption and the local-only status of a held request.
+/// The panel's request entry: typed field, hold-to-talk, opt-in hands-free,
+/// microphone indicator, live caption and the local-only status of a held request.
 struct RequestSectionView: View {
     @ObservedObject var model: SessionModel
     @ObservedObject var pushToTalk: PushToTalkController
     @ObservedObject var shortcut: TalkShortcutService
+    @ObservedObject var conversation: VoiceConversationController
 
     init(model: SessionModel) {
         self.model = model
         self.pushToTalk = model.voice.pushToTalk
         self.shortcut = model.voice.shortcut
+        self.conversation = model.voice.conversation
     }
 
     var body: some View {
@@ -20,6 +22,12 @@ struct RequestSectionView: View {
             HStack(alignment: .firstTextBaseline) {
                 Text("Request").font(.subheadline.bold())
                 Spacer()
+                if conversation.phase.isOn {
+                    Label("Hands-free", systemImage: "waveform")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Hands-free on")
+                }
                 MicrophoneIndicator(phase: pushToTalk.phase)
             }
 
@@ -30,6 +38,8 @@ struct RequestSectionView: View {
                         guard model.draft != value else { return }
                         model.draft = value
                         model.command?.draftEdited()
+                        // Typing takes over from hands-free at once.
+                        model.typingTookOver()
                     }
                 ))
                     .textFieldStyle(.roundedBorder)
@@ -64,6 +74,9 @@ struct RequestSectionView: View {
                 }
             } else {
                 VoiceCapabilityView(pushToTalk: pushToTalk)
+            }
+            if pushToTalk.capability.isAvailable || conversation.phase.isOn {
+                HandsFreeControl(model: model, conversation: conversation, pushToTalk: pushToTalk)
             }
 
             if pushToTalk.phase.isActive, !pushToTalk.partialTranscript.isEmpty {
@@ -101,6 +114,88 @@ struct RequestSectionView: View {
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Opt-in hands-free conversation: start and stop, what the microphone is
+/// doing between turns, and the opt-in to hear short responses. Stop owns
+/// Escape while hands-free is on and nothing else does (see `StopRow`).
+struct HandsFreeControl: View {
+    let model: SessionModel
+    @ObservedObject var conversation: VoiceConversationController
+    @ObservedObject var pushToTalk: PushToTalkController
+
+    var body: some View {
+        if let command = model.command {
+            // Start depends on the command session; Escape on the controller.
+            Observing(command) { Observing(model.controller) { content } }
+        } else {
+            content
+        }
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                if conversation.phase.isOn {
+                    Button(role: .destructive) { model.stopConversation() } label: {
+                        Label("Stop Hands-Free", systemImage: "stop.circle")
+                    }
+                    .keyboardShortcut(ownsEscape ? .cancelAction : nil)
+                    .accessibilityHint("Turns the microphone off and stops listening for spoken requests")
+                    if conversation.phase == .listening {
+                        Button("Done") { conversation.finishTurn() }
+                            .accessibilityHint("Finishes the spoken request now instead of waiting for a pause")
+                    }
+                    if conversation.phase == .speaking {
+                        Button("Skip") { conversation.skipReadback() }
+                            .accessibilityHint("Stops reading the response aloud")
+                    }
+                } else {
+                    Button { model.startConversation() } label: {
+                        Label("Start Hands-Free", systemImage: "waveform")
+                    }
+                    .disabled(!model.canStartConversation)
+                    .accessibilityHint("Listens for one spoken request at a time until you stop. Pauses end each request. Approvals still need a click.")
+                }
+                Spacer(minLength: 0)
+            }
+            if conversation.phase.isOn {
+                Text(VoiceText.conversationPhase(conversation.phase))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.updatesFrequently)
+            } else if let end = conversation.lastEnd, let text = VoiceText.conversationEnd(end) {
+                Label(text, systemImage: "exclamationmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !model.controller.typingStopsHandsFree {
+                // Honest about the limit: only typing in the request field is seen.
+                Label(VoiceText.handsFreeTypingUnwatched, systemImage: "keyboard")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if conversation.canReadBack {
+                Toggle("Read short responses aloud", isOn: $conversation.readsResponsesAloud)
+                    .font(.caption)
+                    .toggleStyle(.checkbox)
+                    .accessibilityHint("Speaks Swoop's own short status after each hands-free request, on this Mac. The microphone stays off while it speaks.")
+            }
+        }
+    }
+
+    /// Hands-free Stop owns Escape only when no voice press or cancellable work does.
+    private var ownsEscape: Bool {
+        HandsFreeControl.ownsEscape(conversation: conversation.phase, pushToTalk: pushToTalk.phase,
+                                    escapeCancelsWork: model.controller.escapeCancelsWork)
+    }
+
+    static func ownsEscape(conversation: VoiceConversationPhase, pushToTalk: PushToTalkPhase, escapeCancelsWork: Bool) -> Bool {
+        conversation.isOn && !pushToTalk.isActive && !escapeCancelsWork
     }
 }
 

@@ -102,10 +102,14 @@ public struct SystemAccessibilityBackend: AccessibilityBackend {
             status = AXUIElementSetAttributeValue(node.element, AXName.value as CFString, value as CFNumber)
         case .showMenu:
             status = AXUIElementPerformAction(node.element, AXName.showMenuAction as CFString)
+        case .press:
+            status = AXUIElementPerformAction(node.element, AXName.pressAction as CFString)
         case .increment:
             status = AXUIElementPerformAction(node.element, AXName.incrementAction as CFString)
         case .decrement:
             status = AXUIElementPerformAction(node.element, AXName.decrementAction as CFString)
+        case .confirm:
+            status = AXUIElementPerformAction(node.element, AXName.confirmAction as CFString)
         }
         return status == .success ? .success(()) : .failure(Self.map(status))
     }

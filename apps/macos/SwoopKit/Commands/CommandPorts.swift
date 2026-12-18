@@ -78,7 +78,12 @@ public protocol CommandRemoteAssistant: Sendable {
     func endScope() async -> ProviderGeneration
     func prepare(_ draft: ProviderRequestDraft, targetToken: String) async throws(ProviderFailure) -> PreparedProviderRequest
     func discardPrepared(_ prepared: PreparedProviderRequest) async
-    func submit(_ prepared: PreparedProviderRequest, approval: PreviewApproval?) async -> ProviderSubmissionResult
+    /// Sends `prepared` once. `admission` is asked synchronously at every
+    /// send boundary up to the HTTP stack (see
+    /// ``ProviderCoordinator/submit(_:approval:admission:)``); a wrapper must
+    /// pass it on unchanged.
+    func submit(_ prepared: PreparedProviderRequest, approval: PreviewApproval?,
+                admission: ProviderSendAdmission?) async -> ProviderSubmissionResult
 }
 
 extension ProviderCoordinator: CommandRemoteAssistant {}
