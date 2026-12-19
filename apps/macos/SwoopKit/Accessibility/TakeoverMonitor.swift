@@ -144,6 +144,11 @@ public enum TakeoverSignal: Sendable, Equatable {
     /// forwarded to the core: hands-free uses it to stop listening. The
     /// gate's ``DispatchGate/State/typingRevision`` already counted it.
     case typing
+    /// A non-exempt scroll toward the selected window while no task is
+    /// active, at most once per ``TakeoverMonitor/scrollNoticeNanoseconds``.
+    /// Carries nothing about the scroll. Never forwarded to the core: it
+    /// hides a numbered Guide highlight whose positions may have moved.
+    case scrolled
 }
 
 /// Native user takeover: observes physical input and cancels the
@@ -195,6 +200,7 @@ public final class TakeoverMonitor: Sendable {
         var epoch: UInt64 = 0
         var targetProcessID: pid_t = 0
         var lastForwardedMove: ObservedInput?
+        var lastScrollNotice: UInt64?
     }
 
     private let source: any InputEventSource
@@ -214,6 +220,8 @@ public final class TakeoverMonitor: Sendable {
 
     /// Pointer moves repeated within this interval are coalesced when forwarding.
     static let moveCoalescingNanoseconds: UInt64 = 50_000_000
+    /// Idle scroll notices are coalesced so a scroll gesture cannot crowd out other signals.
+    static let scrollNoticeNanoseconds: UInt64 = 100_000_000
 
     /// - Parameter clock: Uptime nanoseconds, the clock of ``ObservedInput/uptimeNanoseconds``.
     public init(source: any InputEventSource, gate: DispatchGate, ownProcessID: pid_t = getpid(),
@@ -322,6 +330,9 @@ public final class TakeoverMonitor: Sendable {
             continuation.yield(.cancelled(generation: cancelled, reason: .userInput))
         }
         if phase == .idle, typed { continuation.yield(.typing) }
+        if phase == .idle, input.kind == .scroll, !exempt, input.destination != .otherApplication, shouldNoteScroll(input) {
+            continuation.yield(.scrolled)
+        }
         // Pointer travel the gate allowed while awaiting approval is never a
         // takeover. Its signal is read late, possibly after Approve moved the
         // same generation to acting, where the core would interrupt: decide
@@ -330,6 +341,15 @@ public final class TakeoverMonitor: Sendable {
         // The core does not know the caller's predicate: forwarding would interrupt there.
         guard phase != .idle, !callerExempt, shouldForward(input, force: cancelled != nil) else { return }
         continuation.yield(.input(input, generation: generation))
+    }
+
+    private func shouldNoteScroll(_ input: ObservedInput) -> Bool {
+        state.withLock { state in
+            if let last = state.lastScrollNotice, input.uptimeNanoseconds >= last,
+               input.uptimeNanoseconds - last < Self.scrollNoticeNanoseconds { return false }
+            state.lastScrollNotice = input.uptimeNanoseconds
+            return true
+        }
     }
 
     /// Coalesces pointer travel. The input that cancelled a generation is always forwarded.

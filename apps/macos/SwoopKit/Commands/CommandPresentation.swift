@@ -73,6 +73,21 @@ public struct CommandHighlight: Sendable, Equatable {
     /// For a scroll request: the direction to scroll (Guide shows it; Act performed it).
     public var direction: AccessibilityScrollDirection?
 
+    /// A model's Guide comparison or walkthrough: the controls numbered 2, 3,
+    /// … after this one, in order, from the same snapshot and frame. Display
+    /// only. Empty for every other highlight; cleared, with the whole
+    /// highlight, by a scroll in the window.
+    public internal(set) var numbered: [NumberedTarget] = []
+
+    public struct NumberedTarget: Sendable, Equatable {
+        public let elementID: UInt64
+        /// Window-local points, like ``CommandHighlight/bounds``.
+        public let bounds: CGRect
+        /// The label as the model saw it: nil when it has none or it is withheld.
+        public let label: String?
+        public let role: AccessibilityRole
+    }
+
     /// Global Core Graphics rectangle (top-left origin) for the overlay.
     public var globalBounds: CGRect { bounds.offsetBy(dx: windowFrame.minX, dy: windowFrame.minY) }
 }

@@ -17,6 +17,8 @@ import Foundation
 struct CommandRemotePayload: Sendable {
     /// Elements described, by provider ID.
     let elementReferences: [String: UInt32]
+    /// The scoped element each provider ID describes.
+    let elementIDs: [String: UInt64]
     /// User texts offered, by provider ID: UTF-8 byte range of the request.
     let textRanges: [String: Range<UInt32>]
     /// Whether an exact unquoted span of the request may be proposed for insertion.
@@ -28,12 +30,14 @@ struct CommandRemotePayload: Sendable {
     init(request: String, candidates: [UInt64], elements: [UInt64: AccessibilityElement], image: ApprovedImage?,
          priorOutcomes: [String] = [], allowsUnquotedText: Bool = false,
          mode: CommandMode? = nil, focus: AccessibilityFocus = .unknown, partialElements: Bool = false,
-         previousExchange: PreviousExchange? = nil, correction: CorrectedGoal? = nil) {
+         previousExchange: PreviousExchange? = nil, correction: CorrectedGoal? = nil, numberedHighlights: Bool = false) {
         var described: [ProposalElement] = []
         var references: [String: UInt32] = [:]
+        var scoped: [String: UInt64] = [:]
         for (index, id) in candidates.prefix(ProviderRequestLimits.elementCount).enumerated() {
             let providerID = "e\(index + 1)"
             references[providerID] = UInt32(index + 1)
+            scoped[providerID] = id
             let element = elements[id]
             // A secure (password) field is never described beyond its role:
             // no label, and nothing but a highlight may be proposed for it.
@@ -69,6 +73,7 @@ struct CommandRemotePayload: Sendable {
             ranges[providerID] = range
         }
         elementReferences = references
+        elementIDs = scoped
         textRanges = ranges
         var draft = ProviderRequestDraft(instruction: request, elements: described, userTexts: texts, priorOutcomes: priorOutcomes,
                                      image: image, allowsInstructionText: allowsUnquotedText)
@@ -76,7 +81,16 @@ struct CommandRemotePayload: Sendable {
         draft.partialElements = partialElements
         draft.previousExchange = previousExchange
         draft.correction = correction
+        // Only Guide draws numbered highlights; Act always plans one target.
+        draft.allowsNumberedHighlights = numberedHighlights && mode == .guide
         self.draft = draft
+    }
+
+    /// The scoped elements a numbered highlight names after its first, in
+    /// order, or nil if any is not one this payload described.
+    func numberedElements(for provider: ProviderProposal) -> [UInt64]? {
+        let ids = provider.numberedTargets.compactMap { elementIDs[$0] }
+        return ids.count == provider.numberedTargets.count ? ids : nil
     }
 
     /// The engine digest of a payload: the first 64 bits of its SHA-256 (never zero).

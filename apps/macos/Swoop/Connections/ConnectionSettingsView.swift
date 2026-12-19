@@ -195,8 +195,12 @@ private struct ConnectionSection: View {
             let capabilities = controller.capabilities(id, model: model)
             ConnectionVerifySheet(connection: connection, model: model,
                                   imageAlreadyVerified: capabilities.imageInput.isVerified,
-                                  storedMode: capabilities.outputMode) { includeImage, outputMode in
-                Task { await controller.verify(id, model: model, includeImage: includeImage, outputMode: outputMode) }
+                                  numberedAlreadyVerified: capabilities.numberedHighlights.isVerified,
+                                  storedMode: capabilities.outputMode) { includeImage, includeNumbered, outputMode in
+                Task {
+                    await controller.verify(id, model: model, includeImage: includeImage, outputMode: outputMode,
+                                            includeNumbered: includeNumbered)
+                }
             }
         }
         .confirmationDialog("Remove \(connection.label)?", isPresented: $confirmingRemoval) {
@@ -346,6 +350,7 @@ private struct ConnectionSection: View {
         let capabilities = controller.capabilities(id, model: model)
         LabeledContent("Structured proposals") { CapabilityLabel(verification: capabilities.structuredProposals) }
         LabeledContent("Image input") { CapabilityLabel(verification: capabilities.imageInput) }
+        LabeledContent("Numbered highlights") { CapabilityLabel(verification: capabilities.numberedHighlights) }
         if capabilities.structuredProposals.isVerified {
             LabeledContent("Output format", value: ConnectionPresentation.outputMode(capabilities.outputMode))
         }

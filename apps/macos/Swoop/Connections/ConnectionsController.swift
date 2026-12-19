@@ -553,7 +553,7 @@ final class ConnectionsController: ObservableObject {
     /// user chose. Call only after the user confirmed the spending terms in
     /// ``ConnectionVerifySheet``.
     func verify(_ id: ConnectionID, model: ModelID, includeImage: Bool,
-                outputMode: ProposalOutputMode = .nativeSchema) async {
+                outputMode: ProposalOutputMode = .nativeSchema, includeNumbered: Bool = false) async {
         guard let connection = connection(id), activities[id] == nil else { return }
         guard allowsNetwork(connection) else {
             notices[id] = Notice(message: Self.disabled.message, tone: .warning)
@@ -565,7 +565,7 @@ final class ConnectionsController: ObservableObject {
         let result: Result<ModelVerificationReport, ProviderFailure>
         do throws(ProviderFailure) {
             result = .success(try await accounts.verifyReporting(id, model: model, includeImage: includeImage,
-                                                                 outputMode: outputMode))
+                                                                 outputMode: outputMode, includeNumbered: includeNumbered))
         } catch {
             result = .failure(error)
         }
@@ -586,7 +586,8 @@ final class ConnectionsController: ObservableObject {
         switch result {
         case .success(let report):
             notices[id] = Notice(message: ConnectionPresentation.verificationSummary(report, testedImage: includeImage),
-                                 tone: report.proposal == .passed && (report.image ?? .passed) == .passed ? .info : .warning)
+                                 tone: [report.proposal, report.image ?? .passed, report.numbered ?? .passed].allSatisfy { $0 == .passed }
+                                    ? .info : .warning)
         case .failure(.cancelled):
             notices[id] = Notice(
                 message: "The test stopped because the selection, credential or account changed. Nothing was recorded.", tone: .info)

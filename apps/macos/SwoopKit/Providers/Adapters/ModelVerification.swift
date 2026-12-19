@@ -24,13 +24,17 @@ public struct ModelVerificationReport: Hashable, Sendable {
     public let proposal: ModelVerificationOutcome
     /// `nil` when the image step did not run.
     public let image: ModelVerificationOutcome?
+    /// The numbered Guide highlight step; `nil` when it did not run.
+    public let numbered: ModelVerificationOutcome?
 
     public init(capabilities: ModelCapabilities, outputMode: ProposalOutputMode,
-                proposal: ModelVerificationOutcome, image: ModelVerificationOutcome?) {
+                proposal: ModelVerificationOutcome, image: ModelVerificationOutcome?,
+                numbered: ModelVerificationOutcome? = nil) {
         self.capabilities = capabilities
         self.outputMode = outputMode
         self.proposal = proposal
         self.image = image
+        self.numbered = numbered
     }
 }
 
@@ -68,6 +72,37 @@ enum ModelVerification {
         case .highlight(.element("e1")), .focus(elementID: "e1"): return true
         default: return false
         }
+    }
+
+    /// A fixed Guide request that allows numbered highlights, so the request
+    /// carries the list form of `element_id` exactly as a session would.
+    static func numberedRequest() -> ProviderRequest {
+        var search = ProposalElement(id: "e1", role: "searchField", label: "Search", actions: [.highlight, .focus])
+        search.windowBounds = CGRect(x: 20, y: 20, width: 240, height: 28)
+        var filters = ProposalElement(id: "e2", role: "menuButton", label: "Filters", actions: [.highlight, .openMenu])
+        filters.windowBounds = CGRect(x: 280, y: 20, width: 90, height: 28)
+        var results = ProposalElement(id: "e3", role: "scrollArea", label: "Results", actions: [.highlight, .scroll])
+        results.windowBounds = CGRect(x: 20, y: 64, width: 350, height: 300)
+        var draft = ProviderRequestDraft(
+            instruction: "Capability check with synthetic data: walk me through the search field, then the Filters button.",
+            elements: [search, filters, results])
+        draft.mode = .guide
+        draft.allowsNumberedHighlights = true
+        return ProviderRequest(id: ProviderRequestID(), generation: ProviderGeneration(0), draft: draft)
+    }
+
+    static func numberedBody(model: ModelID,
+                             outputMode: ProposalOutputMode = .nativeSchema) throws(ProviderFailure) -> (ProviderRequest, Data) {
+        let request = numberedRequest()
+        return (request, try ResponsesRequestBuilder.body(for: request, model: model, outputMode: outputMode))
+    }
+
+    /// Passes only for a valid numbered highlight of exactly the search field,
+    /// then the Filters button. A single target, another order or an extra
+    /// control does not show that the model uses the list form as asked.
+    static func checkNumbered(_ text: String, request: ProviderRequest) -> Bool {
+        guard let proposal = try? ProposalValidator.validate(text, for: request) else { return false }
+        return proposal.action == .highlight(.element("e1")) && proposal.numberedTargets == ["e2"]
     }
 
     static var colorFormat: [String: Any] { [

@@ -69,6 +69,14 @@ Choose **Correct…** to change a model goal while it runs, waits for approval o
 
 The model receives the original goal, up to two recent corrections, up to eight verified step summaries and a flag indicating whether an action may have taken effect. This context cannot authorize an action or supply text to insert. Earlier images are never resent. The same consent, text review and image approval rules apply.
 
+### Numbered highlights
+
+For a comparison or walkthrough, Guide can outline up to four controls at once and number them in the model's order. The panel lists the same numbers for VoiceOver. The model test leaves numbered highlights off unless you turn on **Also test numbered highlights**, which sends one more synthetic request. If the test fails, Guide highlights one control at a time. Skipping it keeps the stored result for that output format; Settings shows it under **Numbered highlights**.
+
+Swoop offers numbering only for model-first Guide goals, and only while Input Monitoring lets it see scrolling. Every control must be one Swoop described to the model in this request, with a position in the current window. Swoop rejects lists that are malformed, mixed, unknown, duplicated or longer than four, along with secure fields, and never acts on a numbered control. Link captions withheld from the model stay withheld in the list, and also when Swoop shows the answer as a single highlight or as text.
+
+Scrolling, clicking or typing outside Swoop's panel (including Page Down or Space) after Swoop read the window, moving or resizing it, losing Input Monitoring, changing or losing the model or connection, a model without a passing test, Stop and quitting all clear the numbers. Pointer movement and the panel do not. Swoop checks on every input notice and at each window check, so a missed notice still clears them at the next check. They come back only with the next answer.
+
 ### Window images and continuous capture
 
 Window images are a separate opt-in after text consent. With model interpretation, each step captures one fresh image of the selected window. Swoop shows that exact image and sends it only after you approve it. Nothing is sent for a rejected image.

@@ -14,7 +14,18 @@ public enum ProposalSchema {
     /// Longest explanation or question accepted from a model.
     public static let messageCharacters = 280
 
-    static var schema: [String: Any] {
+    /// Most elements one numbered Guide highlight may name.
+    public static let maxNumberedTargets = 4
+
+    /// The schema for `draft`. `element_id` is one ID or null, and, only when
+    /// the draft allows numbered highlights, may instead be a list of IDs.
+    /// The list's length is not in the schema (`minItems` and `maxItems` are
+    /// not supported by every structured output model): the instructions state
+    /// 2 to ``maxNumberedTargets`` and ``ProposalValidator`` enforces it.
+    static func schema(for draft: ProviderRequestDraft) -> [String: Any] {
+        let elementID: [String: Any] = draft.allowsNumberedHighlights ? ["anyOf": [
+            ["type": "string"], ["type": "null"], ["type": "array", "items": ["type": "string"]] as [String: Any],
+        ]] : ["type": ["string", "null"]]
         let number: [String: Any] = ["type": "number"]
         let region: [String: Any] = [
             "anyOf": [
@@ -33,7 +44,7 @@ public enum ProposalSchema {
             "required": fields.sorted(),
             "properties": [
                 "kind": ["type": "string", "enum": kinds],
-                "element_id": ["type": ["string", "null"]],
+                "element_id": elementID,
                 "direction": ["type": ["string", "null"], "enum": ["up", "down", NSNull()]],
                 "region": region,
                 "text_ref": ["type": ["string", "null"]],
@@ -42,9 +53,9 @@ public enum ProposalSchema {
         ]
     }
 
-    /// The Responses API `text.format` object.
-    static var responseFormat: [String: Any] {
-        ["type": "json_schema", "name": name, "strict": true, "schema": schema]
+    /// The Responses API `text.format` object for `draft`.
+    static func responseFormat(for draft: ProviderRequestDraft) -> [String: Any] {
+        ["type": "json_schema", "name": name, "strict": true, "schema": schema(for: draft)]
     }
 
     /// Fixed instructions. User content goes into the input, never here.
@@ -79,6 +90,13 @@ public enum ProposalSchema {
     or may not have taken effect: judge only from the current elements and never assume either.
     """
 
+    /// Appended only for a Guide request that allows numbered highlights.
+    static let numberedHighlightRule = """
+    To compare several controls or walk through them in order, use one highlight with element_id set to an \
+    ordered list of 2 to \(maxNumberedTargets) distinct IDs that have window_bounds. Swoop numbers them from 1 in \
+    that order. Refer to them by those numbers in message. Otherwise use a single ID.
+    """
+
     /// `text_ref` prefix naming an exact span of the request, accepted only
     /// when the draft opted in with ``ProviderRequestDraft/allowsInstructionText``.
     static let literalTextPrefix = "literal:"
@@ -98,6 +116,7 @@ public enum ProposalSchema {
         var rules = [instructions]
         if draft.mode != nil { rules.append(goalRule) }
         if draft.correction != nil { rules.append(correctionRule) }
+        if draft.allowsNumberedHighlights { rules.append(numberedHighlightRule) }
         if draft.allowsInstructionText { rules.append(instructionTextRule) }
         return rules.joined(separator: "\n\n")
     }

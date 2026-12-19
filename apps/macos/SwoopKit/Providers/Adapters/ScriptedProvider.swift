@@ -144,6 +144,11 @@ enum OfflineDemo {
     /// draws, of the check's own synthetic search field.
     static let checkProposal = proposal(kind: "highlight", elementID: "e1", message: "Offline demo: the search field.")
 
+    /// The answer to the synthetic numbered highlight check: the check's own
+    /// search field, then its Filters button. It only draws.
+    static let numberedCheckProposal = proposal(kind: "highlight", elementID: ["e1", "e2"],
+                                                message: "Offline demo: 1 is the search field, 2 is Filters.")
+
     /// The colour of the generated image in the synthetic image check.
     static let checkColor = #"{"color":"green"}"#
 
@@ -153,6 +158,8 @@ enum OfflineDemo {
     /// depend on the request ID or model.
     private static let checkContext = try? ResponsesRequestBuilder.contextText(
         for: ModelVerification.proposalRequest().draft)
+    private static let numberedCheckContext = try? ResponsesRequestBuilder.contextText(
+        for: ModelVerification.numberedRequest().draft)
 
     static func step(answering body: Data) -> ScriptedProvider.Step {
         guard let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
@@ -162,7 +169,10 @@ enum OfflineDemo {
         }
         if name == imageCheckFormat { return .respond(checkColor) }
         guard name == ProposalSchema.name else { return .fail(.invalidRequest(.payload)) }
-        return .respond(firstInputText(object) == checkContext ? checkProposal : unsupportedProposal)
+        guard let context = firstInputText(object) else { return .respond(unsupportedProposal) }
+        if context == checkContext { return .respond(checkProposal) }
+        if context == numberedCheckContext { return .respond(numberedCheckProposal) }
+        return .respond(unsupportedProposal)
     }
 
     private static func firstInputText(_ object: [String: Any]) -> String? {
@@ -171,9 +181,9 @@ enum OfflineDemo {
         return first["text"] as? String
     }
 
-    private static func proposal(kind: String, elementID: String?, message: String) -> String {
+    private static func proposal(kind: String, elementID: Any?, message: String) -> String {
         let object: [String: Any] = [
-            "kind": kind, "element_id": elementID.map { $0 as Any } ?? NSNull(), "direction": NSNull(),
+            "kind": kind, "element_id": elementID ?? NSNull(), "direction": NSNull(),
             "region": NSNull(), "text_ref": NSNull(), "message": message,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: .sortedKeys),

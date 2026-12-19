@@ -117,14 +117,19 @@ struct ConnectionVerifySheet: View {
     let connection: ProviderConnection
     let model: ModelID
     let imageAlreadyVerified: Bool
+    let numberedAlreadyVerified: Bool
     /// The mode stored for this connection and model; preselected.
     let storedMode: ProposalOutputMode
-    let run: (_ includeImage: Bool, _ outputMode: ProposalOutputMode) -> Void
+    let run: (_ includeImage: Bool, _ includeNumbered: Bool, _ outputMode: ProposalOutputMode) -> Void
     @State private var includeImage = false
+    /// Opt-in: one more request, billed like the others.
+    @State private var includeNumbered = false
     @State private var outputMode: ProposalOutputMode?
     @Environment(\.dismiss) private var dismiss
 
-    private var requestCount: Int { ConnectionPresentation.verificationRequestCount(includeImage: includeImage) }
+    private var requestCount: Int {
+        ConnectionPresentation.verificationRequestCount(includeImage: includeImage, includeNumbered: includeNumbered)
+    }
     private var isLocal: Bool { connection.kind == .scripted }
     /// The scripted provider answers native-schema requests only.
     private var offersModeChoice: Bool { !isLocal }
@@ -157,12 +162,20 @@ struct ConnectionVerifySheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("What is sent").font(.subheadline.weight(.semibold))
                 Label("A sample request asking the model to find Search among two fictional controls.", systemImage: "doc.text")
+                if includeNumbered {
+                    Label("If it passes, another request asks for two of three fictional controls in order.", systemImage: "list.number")
+                }
                 if includeImage {
-                    Label("If the first test passes, a second request asks for the color of a generated 32×32 image.", systemImage: "photo")
+                    Label("If the first test passes, another request asks for the color of a generated 32×32 image.", systemImage: "photo")
                 }
                 Label("The test uses no content from your window or requests.", systemImage: "hand.raised")
             }
             .font(.callout)
+
+            Toggle(isOn: $includeNumbered) {
+                Text("Also test numbered highlights")
+                Text(ConnectionPresentation.numberedTestDetail(alreadyVerified: numberedAlreadyVerified && mode == storedMode))
+            }
 
             Toggle(isOn: $includeImage) {
                 Text("Also test image input")
@@ -185,7 +198,7 @@ struct ConnectionVerifySheet: View {
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button(isLocal ? "Run Test" : "Send \(requestCount) Test Request\(requestCount == 1 ? "" : "s")") {
-                    run(includeImage, mode)
+                    run(includeImage, includeNumbered, mode)
                     dismiss()
                 }
             }

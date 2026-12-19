@@ -96,9 +96,9 @@ struct ConnectionLayoutTests {
             await render(ConnectionPickerView(controller: harness.connections).padding(), "picker", size: NSSize(width: 420, height: 90), dark: dark)
         }
         await render(ConnectionVerifySheet(connection: ProviderConnection(kind: .openAIAPIKey, label: "Personal API key"),
-                                           model: ModelID("gpt-test")!, imageAlreadyVerified: false,
-                                           storedMode: .nativeSchema) { _, _ in },
-                     "verify", size: NSSize(width: 460, height: 600))
+                                           model: ModelID("gpt-test")!, imageAlreadyVerified: false, numberedAlreadyVerified: false,
+                                           storedMode: .nativeSchema) { _, _, _ in },
+                     "verify", size: NSSize(width: 460, height: 680))
         await render(APIKeySheet(mode: .add) { _, _ in .success(()) }, "apikey", size: NSSize(width: 440, height: 300))
     }
 

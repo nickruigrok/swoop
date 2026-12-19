@@ -1301,6 +1301,8 @@ final class SessionController: ObservableObject {
     /// in the scope yet or the highlight belongs to an older frame. Never
     /// shows one again: only the engine's next highlight does.
     private func placementChanged() {
+        // A numbered highlight also needs scrolling to stay observable.
+        command?.revalidateNumberedHighlight()
         updateVisibleHighlight(visibleHighlight)
     }
 

@@ -263,6 +263,31 @@ struct TakeoverMonitorTests {
         #expect(signals.contains(.cancelled(generation: 1, reason: .userInput)))
     }
 
+    @Test("Idle: a scroll toward the target is noticed, coalesced and never forwarded; the panel and other apps are not")
+    func idleScroll() async {
+        let gate = DispatchGate()
+        let source = FakeAXInputSource()
+        var monitor: TakeoverMonitor? = TakeoverMonitor(source: source, gate: gate, ownProcessID: own)
+        let stream = monitor!.signals
+        monitor!.start(targetProcessID: target)
+        let step = TakeoverMonitor.scrollNoticeNanoseconds
+
+        source.send(raw(.scroll, to: own, at: 1))                            // Swoop's panel
+        source.send(raw(.scroll, to: 77, at: 2))                             // another application
+        source.send(raw(.scroll, to: target, from: own, hid: false, at: 3))  // Swoop's own
+        source.send(raw(.scroll, to: target, at: 10))                        // noticed
+        source.send(raw(.scroll, to: target, at: 10 + step / 2))             // coalesced
+        source.send(raw(.scroll, to: 0, at: 10 + step))                      // unknown destination: noticed
+        source.send(raw(.pointerButton, to: target, at: 20 + 3 * step))      // not a scroll
+        #expect(gate.state.cancellation == nil && gate.state.typingRevision == 0)
+
+        monitor = nil
+        var signals: [TakeoverSignal] = []
+        for await signal in stream { signals.append(signal) }
+        #expect(signals.filter { $0 == .scrolled }.count == 2)
+        #expect(!signals.contains { if case .input = $0 { true } else { false } }, "nothing forwarded while idle")
+    }
+
     @Test("A modifier press is typing unless the talk shortcut's own key follows; it still cancels acting work at once")
     func modifierPresses() async {
         func key(release: Bool = false, modifier: Bool = false, matched: Bool = false, to pid: pid_t = 77, at time: UInt64) -> RawInputEvent {

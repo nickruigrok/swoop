@@ -623,10 +623,17 @@ final class SessionRemoteFixture {
     let stored: StoredState?
     private var baseline = 0
 
-    init(steps: [ScriptedProvider.Step] = [], remoteProvidersEnabled: Bool = true, stored: StoredState? = nil) {
+    /// Whether `ready()` also runs (and passes) the numbered highlight test.
+    let numbered: Bool
+
+    init(steps: [ScriptedProvider.Step] = [], remoteProvidersEnabled: Bool = true, stored: StoredState? = nil,
+         numbered: Bool = false) {
         self.stored = stored
-        // The first two answers serve the capability test in `ready()`.
-        scripted = ScriptedProvider(steps: [.respond(sessionProposal("focus", element: "e1")), .respond(#"{"color":"green"}"#)] + steps)
+        self.numbered = numbered
+        // The first answers serve the capability test in `ready()`.
+        let ordered = #"{"direction":null,"element_id":["e1","e2"],"kind":"highlight","message":"","region":null,"text_ref":null}"#
+        scripted = ScriptedProvider(steps: [.respond(sessionProposal("focus", element: "e1"))]
+                                    + (numbered ? [.respond(ordered)] : []) + [.respond(#"{"color":"green"}"#)] + steps)
         let preferences: any ProviderPreferencesStore = stored?.preferences ?? SessionMemoryPreferences()
         let secrets: any SecretStore = stored?.secrets ?? SessionMemorySecrets()
         accounts = ProviderAccounts(preferences: preferences, secrets: secrets, transport: transport,
@@ -647,7 +654,7 @@ final class SessionRemoteFixture {
         await connections.addScriptedConnection()
         let id = connections.connections[0].id
         await connections.select(id, model: Self.model)
-        await connections.verify(id, model: Self.model, includeImage: true)
+        await connections.verify(id, model: Self.model, includeImage: true, includeNumbered: numbered)
         baseline = await scripted.receivedBodies.count
         return id
     }

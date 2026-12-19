@@ -103,6 +103,7 @@ final class TargetHighlightOverlay {
         let frame = ScreenCoordinates.appKitRect(fromGlobal: highlight.windowFrame, primaryDisplayHeight: primaryHeight)
         window.setFrame(frame, display: false)
         view.caption = HighlightCaption.title(for: highlight)
+        view.numbered = highlight.numbered.map(\.bounds)
         view.target = highlight.bounds
         view.isEstimate = highlight.isVisualEstimate || highlight.isTentative
         window.orderFrontRegardless()
@@ -114,9 +115,12 @@ final class TargetHighlightOverlay {
     }
 }
 
-/// Draws one outline in window-local points (flipped, top-left origin).
+/// Draws one outline in window-local points (flipped, top-left origin), or
+/// for a numbered highlight one outline and number badge per control.
 final class TargetHighlightView: NSView {
     var caption = ""
+    /// Controls 2, 3, … of a numbered highlight; `target` is control 1.
+    var numbered: [CGRect] = []
     var target: CGRect = .zero {
         didSet { needsDisplay = true }
     }
@@ -129,14 +133,45 @@ final class TargetHighlightView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard !target.isEmpty else { return }
-        let outline = NSBezierPath(roundedRect: target.insetBy(dx: -3, dy: -3), xRadius: 5, yRadius: 5)
+        let targets = [target] + numbered
+        targets.forEach(drawOutline)
+        guard numbered.isEmpty else {
+            // The order is the guidance: the panel lists the same numbers.
+            for (index, badge) in HighlightCaption.badges(for: targets, in: bounds).enumerated() {
+                if let badge { drawBadge(index + 1, in: badge) }
+            }
+            return
+        }
+        drawCaption()
+    }
+
+    private func drawOutline(_ rect: CGRect) {
+        let outline = NSBezierPath(roundedRect: rect.insetBy(dx: -3, dy: -3), xRadius: 5, yRadius: 5)
         outline.lineWidth = 3
         if isEstimate { outline.setLineDash([6, 4], count: 2, phase: 0) }
         NSColor.controlAccentColor.withAlphaComponent(0.15).setFill()
         outline.fill()
         NSColor.controlAccentColor.setStroke()
         outline.stroke()
+    }
 
+    /// White on near-black with a white ring: legible over light and dark content.
+    private func drawBadge(_ number: Int, in frame: CGRect) {
+        NSColor.black.withAlphaComponent(0.9).setFill()
+        NSBezierPath(ovalIn: frame).fill()
+        NSColor.white.setStroke()
+        let ring = NSBezierPath(ovalIn: frame.insetBy(dx: 1, dy: 1))
+        ring.lineWidth = 1.5
+        ring.stroke()
+        let text = NSAttributedString(string: String(number), attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .bold),
+            .foregroundColor: NSColor.white
+        ])
+        let size = text.size()
+        text.draw(at: CGPoint(x: frame.midX - size.width / 2, y: frame.midY - size.height / 2))
+    }
+
+    private func drawCaption() {
         let text = NSAttributedString(string: caption, attributes: [
             .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
             .foregroundColor: NSColor.white

@@ -130,6 +130,12 @@ enum ConnectionPresentation {
                          ? "Its verified result (\(outputMode(report.capabilities.outputMode))) is kept."
                          : "It is marked not supported for remote help. Guide keeps working on this Mac.")
         }
+        switch report.numbered {
+        case .passed?: parts.append("Numbered Guide highlights: verified.")
+        case .invalidAnswer?, .refused?, .formatUnsupported?:
+            parts.append("Numbered Guide highlights: not verified, so Guide highlights one control at a time.")
+        case nil: break
+        }
         if testedImage {
             switch report.image {
             case .passed?: parts.append("Images: verified.")
@@ -157,8 +163,18 @@ enum ConnectionPresentation {
     }
 
     /// Requests a capability test sends: one for structured proposals, plus
-    /// one for image input when asked.
-    static func verificationRequestCount(includeImage: Bool) -> Int { includeImage ? 2 : 1 }
+    /// one each for numbered Guide highlights and image input when asked.
+    static func verificationRequestCount(includeImage: Bool, includeNumbered: Bool = false) -> Int {
+        1 + (includeImage ? 1 : 0) + (includeNumbered ? 1 : 0)
+    }
+
+    /// The numbered highlight test's detail. Skipping it keeps the result
+    /// stored for the chosen format, so a verified one stays verified.
+    static func numberedTestDetail(alreadyVerified: Bool) -> String {
+        alreadyVerified
+            ? "Already verified. Testing again uses one more request."
+            : "Lets Guide number several controls in one answer. Until this test passes, Guide highlights one control at a time."
+    }
 
     static func spendingTerms(for kind: ProviderKind) -> String {
         switch kind {

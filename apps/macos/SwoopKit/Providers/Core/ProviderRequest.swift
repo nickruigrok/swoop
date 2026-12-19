@@ -125,6 +125,10 @@ public struct ProviderRequestDraft: Hashable, Sendable {
     var correction: CorrectedGoal?
     var mode: CommandMode?
     var partialElements = false
+    /// Guide only: a highlight may name an ordered list of 2 to
+    /// ``ProposalSchema/maxNumberedTargets`` elements with window bounds
+    /// (see ``ProviderProposal/numberedTargets``). Off by default.
+    var allowsNumberedHighlights = false
     public var elements: [ProposalElement]
     public var userTexts: [UserTextReference]
     /// Short local summaries of relevant earlier outcomes, such as "focus e2: verified".
@@ -212,6 +216,7 @@ extension ProviderRequestDraft {
                   }) else { throw .invalidRequest(.priorOutcomes) }
         }
         guard elements.count <= ProviderRequestLimits.elementCount else { throw .invalidRequest(.elements) }
+        guard !allowsNumberedHighlights || mode == .guide else { throw .invalidRequest(.payload) }
         var elementIDs = Set<String>()
         for element in elements {
             guard Self.isValidID(element.id), elementIDs.insert(element.id).inserted,
