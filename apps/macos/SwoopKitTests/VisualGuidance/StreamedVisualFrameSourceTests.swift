@@ -504,7 +504,8 @@ struct StreamedVisualFrameSourceTests {
 
     @Test("A change during the step is served from the newest frame; frames skipped in between lose no change")
     func changeUsesNewestFrame() async throws {
-        let source = source(limits: limits(frameWait: .seconds(5)))
+        // Give the scripted update the full frame wait even if the previous frame is stale.
+        let source = source(limits: limits(frameWait: .seconds(5), staleFrameWait: .seconds(5)))
         source.setArmed(true)
         _ = try await capture(source).get()
 
@@ -523,8 +524,7 @@ struct StreamedVisualFrameSourceTests {
 
     @Test("Pixels superseded before they are claimed are never paired with another frame's sample")
     func supersededPixelsWaitForTheirFrame() async throws {
-        // The step's order decides the outcome, never its speed: the wait that
-        // rejecting the earlier step's frame as stale starts is as long as the frame wait.
+        // Give the scripted update the full frame wait even if the previous frame is stale.
         let source = source(limits: limits(frameWait: .seconds(5), staleFrameWait: .seconds(5)))
         source.setArmed(true)
         _ = try await capture(source).get()
@@ -1129,7 +1129,8 @@ struct StreamedVisualFrameSourceTests {
 
     @Test("A resize reconfigures the output and never serves a frame of the old size; a move alone reconfigures nothing")
     func resizeWaitsForNewOutput() async throws {
-        let source = source(limits: limits(frameWait: .seconds(5)))
+        // Give the scripted update the full frame wait even if the previous frame is stale.
+        let source = source(limits: limits(frameWait: .seconds(5), staleFrameWait: .seconds(5)))
         source.setArmed(true)
         _ = try await capture(source).get()
 

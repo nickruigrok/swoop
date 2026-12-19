@@ -64,14 +64,17 @@ final class SyntheticWindowStream: CaptureStreamControlling, @unchecked Sendable
     }
 
     /// New pixels of the whole window, stored and then reported.
-    func change() {
+    /// - Parameter unknownDamage: The sample carries no damage metadata, so
+    ///   the core treats it as a full candidate at once rather than as motion
+    ///   it defers until the window settles.
+    func change(unknownDamage: Bool = false) {
         let size = try! CoreEngine.recommendedCaptureSize(windowSize: SessionHarness.window.bounds.size, scale: 2)
         let (sample, frames, onSample) = state.withLockUnchecked { state in
             state.sequence += 1
             state.time = max(state.time + 1, state.clock?.now() ?? 0)
             let content = PixelRect(x: 0, y: 0, width: size.width, height: size.height)
             return (CapturedSample(sequence: state.sequence, captureTime: state.time, status: .complete, pixelWidth: size.width,
-                                   pixelHeight: size.height, contentRect: content, dirtyRects: [content]),
+                                   pixelHeight: size.height, contentRect: content, dirtyRects: unknownDamage ? nil : [content]),
                     state.frames, state.onSample)
         }
         var buffer: CVPixelBuffer?
@@ -79,19 +82,6 @@ final class SyntheticWindowStream: CaptureStreamControlling, @unchecked Sendable
               let buffer else { return }
         frames?.replacePending(sequence: sample.sequence, buffer: buffer, presentationTime: hostNow())
         onSample?(sample)
-    }
-
-    /// Delivers one change as soon as a step waits for pixels.
-    func changeOnceStepWaits() -> Task<Void, Never> {
-        Task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(10))
-                if !Task.isCancelled, state.withLockUnchecked({ $0.frames })?.isRetaining == true {
-                    change()
-                    return
-                }
-            }
-        }
     }
 }
 
@@ -179,10 +169,17 @@ struct SessionGoalImageStreamTests {
         h.controller.reject(still)
         await h.settle()
 
-        // A change during the step: the stream's new frame.
-        let ticker = h.windowStream.changeOnceStepWaits()
+        // Deliver one fresh frame after retention starts and before acquisition.
+        // Omit damage metadata so motion settling cannot race the stale-frame timeout.
+        let window = h.windowStream
+        let changes = OSAllocatedUnfairLock(initialState: 0)
+        await stream.setHooks(.init(beforeAcquire: {
+            guard changes.withLock({ $0 += 1; return $0 }) == 1 else { return }
+            window.change(unknownDamage: true)
+        }))
         await h.submit(goal)
-        ticker.cancel()
+        await stream.setHooks(.init())
+        #expect(changes.withLock { $0 } == 1, "one step, one change")
         let changed = try #require(h.command.approval)
         #expect(changed.image != nil)
         #expect(h.frames.captures == 2)
