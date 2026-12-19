@@ -57,6 +57,27 @@ public struct CommandRemoteState: Sendable, Equatable {
     public init() {}
 }
 
+/// A mid-task correction of a model goal, for the panel. Local only: the
+/// goal text is shown here and travels only inside the corrected request's
+/// payload, under the consent that already covers it.
+public struct CommandCorrection: Sendable, Equatable {
+    /// The goal being corrected, as the person gave it.
+    public let goal: String
+    /// Earlier goals carried along with `goal` (the original goal and earlier
+    /// corrections, within ``ProviderRequestLimits/correctedGoalCount``).
+    public let earlierGoals: Int
+    /// Verified steps carried as context: exactly the summaries sent, the most
+    /// recent within ``ProviderRequestLimits/priorOutcomeCount``.
+    public let verifiedSteps: Int
+    /// An earlier step was dispatched but never verified: it may or may not have taken effect.
+    /// While armed it follows the settled report of any dispatch still outstanding.
+    public let lastStepUncertain: Bool
+
+    func uncertain(_ uncertain: Bool) -> Self {
+        Self(goal: goal, earlierGoals: earlierGoals, verifiedSteps: verifiedSteps, lastStepUncertain: uncertain)
+    }
+}
+
 /// One selected window's command session: the single owner of the command
 /// engine, and the only object the app layer talks to for commands.
 ///
@@ -78,7 +99,9 @@ public struct CommandRemoteState: Sendable, Equatable {
 public final class CommandSession: ObservableObject {
     // MARK: Observable state
 
-    @Published public private(set) var status = CommandStatus()
+    @Published public private(set) var status = CommandStatus() {
+        didSet { if armedCorrection != nil { refreshCorrectionUncertainty() } }
+    }
     /// The target to outline, if any. Hide the overlay when nil.
     @Published public private(set) var highlight: CommandHighlight?
     /// The approval to present, if any.
@@ -108,6 +131,12 @@ public final class CommandSession: ObservableObject {
     /// A key was pressed while no task was active (``TakeoverSignal/typing``).
     /// Nothing about the key. The engine is not told; hands-free stops on it.
     public var onTyping: (@MainActor () -> Void)?
+
+    /// An armed correction was dropped without being used (its scope
+    /// changed, or it was cancelled). `true` when input started for it was
+    /// discarded with it: speech being recorded or finalized, or a request
+    /// waiting for an outstanding dispatch. Nothing of it is ever submitted.
+    public var onCorrectionDropped: (@MainActor (Bool) -> Void)?
 
     // MARK: Dependencies
 
@@ -191,6 +220,250 @@ public final class CommandSession: ObservableObject {
     }
 
     private var requestSuperseded = false
+
+    // MARK: Mid-task correction
+
+    /// The instruction of the current model-first task (kept across Resume),
+    /// so that it can be corrected. Nil for local tasks.
+    private var taskGoal: String?
+    /// What the current task corrects, if it is a correction (kept across Resume).
+    private var taskCorrection: CorrectedGoal?
+    /// A correction armed by ``beginCorrection()``, bound to exactly the
+    /// session, window and selection it was armed in. The next typed or
+    /// spoken request consumes it; anything that changes that scope drops it.
+    private struct ArmedCorrection {
+        let id: UInt64
+        /// A correction is scoped to the mode it was armed in, however the mode changes.
+        let mode: CommandMode
+        let earlierGoals: [String]
+        let verifiedProgress: [String]
+        /// Uncertainty inherited from the goal this one corrected. The current
+        /// goal's own uncertainty is read from `status`, once its dispatch is reported.
+        let inheritedUncertain: Bool
+        let sessionID: UInt64
+        let targetToken: String
+        let selection: ModelSelection
+    }
+
+    private var armedCorrection: ArmedCorrection?
+    private var lastCorrectionID: UInt64 = 0
+    /// The scope the engine's current listening began in (see ``beginListening()``).
+    private var listeningScope = RequestScope(correctionID: nil)
+    /// The engine keeps the interrupted task while a correction is spoken
+    /// (every listening decision carries `RESUMABLE` then). Its correction
+    /// context is still the task's until the transcript is taken up.
+    private var listeningKeepsTask = false
+    /// The correction waiting for its text or speech, if one is armed.
+    @Published public private(set) var correction: CommandCorrection?
+    /// What the current task corrected, while it is the current task.
+    @Published public private(set) var correctedGoal: CommandCorrection?
+
+    /// Whether Correct can be offered: a model goal of this session is
+    /// running, waiting for an approval or interrupted, under text consent.
+    public var canCorrect: Bool {
+        guard status.isActive, armedCorrection == nil, modelFirstTask, let goal = taskGoal, Self.isCarriableGoal(goal),
+              remote.consentsToText, targetToken != nil, remote.selection != nil else { return false }
+        let state = status.state
+        return hasQueuedAction || textReview != nil || state.isActing || state == .awaitingApproval || state == .interrupted
+    }
+
+    /// The explicit Correct action. Stops the goal at once, as Escape would:
+    /// a pending approval or text review is declined, preparation, image
+    /// capture and any transfer are cancelled, the native gate is cancelled
+    /// and a queued request is dropped. A dispatch already in flight is still
+    /// reported, and the correction waits for that report. Then the next typed
+    /// or spoken request is taken as the correction: it is sent with the
+    /// earlier goals and their verified steps as untrusted context, and the
+    /// earlier task can no longer be resumed. Nothing is sent until then.
+    @discardableResult
+    public func beginCorrection() -> Bool {
+        guard canCorrect, let goal = taskGoal, let token = targetToken, let selection = remote.selection else { return false }
+        let earlier = taskCorrection
+        // Exactly what the correction will carry, so the panel discloses what is sent.
+        let goals = CorrectedGoal.goals(earlier?.earlierGoals ?? [], adding: goal)
+        let progress = CorrectedGoal.progress(earlier?.verifiedProgress ?? [], adding: priorOutcomes)
+        let inherited = earlier?.lastStepUncertain ?? false
+        if hasQueuedAction || textReview != nil || status.state.isActing || status.state == .awaitingApproval { escape() }
+        guard status.isActive else { return false }
+        lastCorrectionID &+= 1
+        armedCorrection = ArmedCorrection(id: lastCorrectionID, mode: status.mode, earlierGoals: goals,
+                                          verifiedProgress: progress, inheritedUncertain: inherited,
+                                          sessionID: lastSessionID, targetToken: token, selection: selection)
+        // A dispatch still outstanding is provisionally uncertain; the banner
+        // follows its report (see `refreshCorrectionUncertainty()`).
+        correction = CommandCorrection(goal: goal, earlierGoals: goals.count - 1, verifiedSteps: progress.count,
+                                       lastStepUncertain: inherited || status.effectUncertain)
+        return true
+    }
+
+    /// Keeps the armed correction's disclosure on the current, settled uncertainty.
+    private func refreshCorrectionUncertainty() {
+        guard let armed = armedCorrection, let shown = correction else { return }
+        let uncertain = armed.inheritedUncertain || status.effectUncertain
+        if shown.lastStepUncertain != uncertain { correction = shown.uncertain(uncertain) }
+    }
+
+    /// Drops the armed correction with everything started for it: a
+    /// correction request still waiting for an earlier dispatch to be
+    /// reported, and speech being recorded or finalized for it (listening is
+    /// cancelled, so its transcript can never start a new goal). The stopped
+    /// goal stays as it was (resumable if the engine allows it). Every scope
+    /// change that invalidates a correction ends here.
+    public func cancelCorrection() {
+        guard armedCorrection != nil || correction != nil else { return }
+        let id = armedCorrection?.id
+        armedCorrection = nil
+        correction = nil
+        var discarded = hasQueuedAction
+        dropQueuedAction()
+        if status.state == .listening, id != nil, listeningScope.correctionID == id {
+            discarded = true
+            apply { [engine, clock] () throws(CommandEngineError) in try engine.cancelListening(now: clock.now()) }
+        }
+        onCorrectionDropped?(discarded)
+    }
+
+    /// What a request is started for: a new goal, or exactly the correction
+    /// armed when its input began. Read it when input begins (a typed
+    /// request waiting for the focus hand-back) and pass it with the
+    /// request; push to talk binds its own when listening begins.
+    public struct RequestScope: Sendable, Equatable {
+        fileprivate let correctionID: UInt64?
+
+        /// Started for a correction, not a new goal.
+        public var isCorrection: Bool { correctionID != nil }
+    }
+
+    /// The scope a request beginning now is started in.
+    public var requestScope: RequestScope { RequestScope(correctionID: armedCorrection?.id) }
+
+    /// The scope a typed draft begun in `begun` is sent in now. A draft
+    /// begun for a new goal follows a correction armed since (Correct makes
+    /// the next request the correction); one begun for a correction is sent
+    /// only for exactly that correction. Nil when that correction was
+    /// cancelled, dropped or consumed: the draft is stale, and is never sent
+    /// as a new goal or as another correction.
+    public func scope(forDraftBegunIn begun: RequestScope) -> RequestScope? {
+        !begun.isCorrection || begun == requestScope ? requestScope : nil
+    }
+
+    /// The single check every typed or spoken request passes before it
+    /// starts: it was started for exactly what is armed now, and an armed
+    /// correction is still in the session, window, selection and consent it
+    /// was armed under. A request started for a correction that was dropped
+    /// meanwhile is discarded, never started as a new goal; a correction
+    /// found out of scope is dropped, with its request.
+    private func admits(_ scope: RequestScope, modelFirst: Bool) -> Bool {
+        guard scope == requestScope else { return false }
+        guard let armed = armedCorrection else { return true }
+        guard modelFirst, inScope(armed) else {
+            cancelCorrection()
+            return false
+        }
+        return true
+    }
+
+    private func inScope(_ armed: ArmedCorrection) -> Bool {
+        remote.consentsToText && status.isActive && status.mode == armed.mode && armed.sessionID == lastSessionID
+            && armed.targetToken == targetToken && remote.selection?.binds(armed.selection) == true
+    }
+
+    /// Consumes the armed correction for the request starting now, if it is
+    /// still in scope. Reads uncertainty before the new request clears it and
+    /// after any outstanding dispatch was reported: a dispatch made before the
+    /// correction counts only if it was submitted, and uncertainty inherited
+    /// from an earlier correction always counts. Its banner (``correction``)
+    /// is withdrawn by the caller, with the rest of its publications.
+    private func takeCorrection() -> (CorrectedGoal, CommandCorrection)? {
+        guard let armed = armedCorrection, let shown = correction else { return nil }
+        armedCorrection = nil
+        // Checked by `admits(_:modelFirst:)` just before; every goal was checked when it was armed (see `canCorrect`).
+        guard modelFirstTask, inScope(armed) else { return nil }
+        let uncertain = armed.inheritedUncertain || status.effectUncertain
+        return (CorrectedGoal(earlierGoals: armed.earlierGoals, verifiedProgress: armed.verifiedProgress, lastStepUncertain: uncertain),
+                shown.uncertain(uncertain))
+    }
+
+    private static func isCarriableGoal(_ goal: String) -> Bool {
+        !goal.isEmpty && goal.utf8.count <= ProviderRequestLimits.instructionBytes
+            && !ProviderRequestDraft.hasControlCharacters(goal)
+    }
+
+    /// The mode can change without ``setMode(_:)``: Act losing a capability
+    /// falls back to Guide in the engine. Checked once the outermost decision
+    /// is fully handled and published, never from a status observer.
+    private func dropCorrectionOutsideMode() {
+        guard let armed = armedCorrection, status.mode != armed.mode else { return }
+        cancelCorrection()
+    }
+
+    /// Forgets the correction state of this session (scope, selection or consent changed).
+    /// A corrected task is correctable only with the chain it carries: once
+    /// that is discarded, its latest (often relative) instruction alone would
+    /// stand for the goal, so the task can no longer be corrected (see
+    /// ``canCorrect``). An uncorrected goal stays correctable.
+    private func dropCorrections() {
+        cancelCorrection()
+        if taskCorrection != nil { taskGoal = nil }
+        taskCorrection = nil
+        if correctedGoal != nil { correctedGoal = nil }
+    }
+
+    /// Image consent narrowed without the opt-out: the same model lost image
+    /// verification. Handled like the manual opt-out: no capture starts, the
+    /// follow-up exchange and any correction armed under the wider grant end,
+    /// and a corrected task ends as the opt-out ends it (see
+    /// ``endCorrectedTask()``). Other model work keeps running, text only.
+    /// Synchronous, so it runs before ``selectModel(_:_:signedIn:)`` suspends:
+    /// nothing admitted meanwhile can consume that correction or capture an image.
+    @discardableResult
+    private func narrowImageConsent() -> Bool {
+        guard remote.consentsToImages else { return false }
+        remote.consentsToImages = false
+        cancelImageAcquisition()
+        forgetExchange()
+        endCorrectedTask()
+        dropCorrections()
+        return true
+    }
+
+    /// A corrected task never outlives its correction context: once that is
+    /// dropped, its next step (a query awaiting elements, a payload, Resume)
+    /// would send the latest instruction standalone, as a new goal. The
+    /// engine still holds the wider image consent here, so withdrawing images
+    /// from it ends every model-driven task, exactly as the manual opt-out
+    /// does. Text consent is kept.
+    private func endCorrectedTask() {
+        guard taskCorrection != nil, status.isActive, remote.consentsToText else { return }
+        let ids = remoteBinding
+        apply { [engine, clock] () throws(CommandEngineError) in
+            try engine.setConsent(connectionID: ids.0, modelID: ids.1, text: true, images: false, now: clock.now())
+        }
+    }
+
+    /// Whether the current corrected task can still take a step with its
+    /// correction context: it is running or waiting, a dispatch of it is not
+    /// reported yet (the report decides whether it can be resumed), or it can
+    /// be resumed. A wider grant drops that context (see ``commitGrant``)
+    /// while the engine keeps the task, so its next step or Resume would send
+    /// the latest instruction standalone. Narrowing never waits for this: it
+    /// ends the corrected task instead (see ``endCorrectedTask()``).
+    private var holdsCorrectionContext: Bool {
+        guard taskCorrection != nil, status.isActive else { return false }
+        if hasQueuedAction || textReview != nil { return true }
+        switch status.state {
+        case .inactive, .ready: return false
+        case .listening: return listeningKeepsTask
+        case .interrupted: return status.canResume || hasUnreportedDispatch
+        case .resolving, .awaitingApproval, .executing, .verifying: return true
+        }
+    }
+
+    /// Image consent would widen while the corrected task holds its context.
+    private func widensOverCorrection(_ images: Bool) -> Bool {
+        images && !remote.consentsToImages && holdsCorrectionContext
+    }
+
     /// The last primitive performed: (action, direction, element).
     private var lastPerformed: (CommandAction, AccessibilityScrollDirection?, UInt64)?
     private var transmission: Task<ProviderSubmissionResult?, Never>?
@@ -212,6 +485,10 @@ public final class CommandSession: ObservableObject {
     private var cancellableWork: Set<Int> = []
     /// PERFORM steps whose dispatch result is not yet reported, by action ID.
     private var performs: [UInt64: Task<Void, Never>] = [:]
+
+    /// A native dispatch of this session is still waiting to be reported.
+    /// Until then the engine cannot say whether an interrupted task may be resumed.
+    public var hasUnreportedDispatch: Bool { !performs.isEmpty }
     private var lastWorkID = 0
     private var scopeTail: Task<Void, Never>?
     private var openingScope: Task<Result<AccessibilityScope, AccessibilityFailure>, Never>?
@@ -242,6 +519,12 @@ public final class CommandSession: ObservableObject {
     private var lastQueuedID: UInt64 = 0
     /// Counts published decisions, to notice a re-entrant one.
     private var decisionSerial: UInt64 = 0
+    /// The engine's latest decision, to recognize one that only repeats it.
+    private var lastDecision: CommandDecision?
+    /// Counts requests begun, to notice a newer one begun by an observer.
+    private var requestEpoch: UInt64 = 0
+    /// The status ``store(_:)`` last stored, put back over an older decision.
+    private var newestStatus = CommandStatus()
 
     /// Accessibility geometry the scope has not accepted yet (a transient
     /// `updateGeometry` failure). It is retried until accepted or replaced.
@@ -506,6 +789,7 @@ public final class CommandSession: ObservableObject {
 
     /// The selected window closed, its owner changed, or the screen locked or slept.
     public func targetLost() {
+        dropCorrections()
         dropQueuedAction()
         guard status.isActive else { return }
         gate.cancel(.sessionEnded)
@@ -517,6 +801,11 @@ public final class CommandSession: ObservableObject {
     /// Act capability is available. Any change cancels active work.
     public func setMode(_ mode: CommandMode) {
         guard status.isActive else { return }
+        // The engine's mode again is no change, and cancels nothing (an
+        // observer can see a published status lag the engine's mode).
+        if let current = try? engine.current(), current.mode == mode { return }
+        // A correction is scoped to the mode it was armed in.
+        cancelCorrection()
         dropQueuedAction()
         if status.state.isActing { gate.cancel(.requested) }
         apply { [engine, clock] () throws(CommandEngineError) in try engine.setMode(mode, now: clock.now()) }
@@ -532,8 +821,13 @@ public final class CommandSession: ObservableObject {
 
     /// A typed request. Work in progress (a draft, an approval or a running
     /// task) is cancelled first, as Escape would.
-    public func submit(_ text: String, modelFirst: Bool = false) {
-        guard status.isActive else { return }
+    ///
+    /// - Parameter scope: The ``requestScope`` read when the request was
+    ///   started (nil: now). A request started for a correction that has
+    ///   since been dropped changes nothing and is never sent.
+    public func submit(_ text: String, modelFirst: Bool = false, scope: RequestScope? = nil) {
+        let scope = scope ?? requestScope
+        guard status.isActive, scope == requestScope else { return }
         switch status.state {
         case .listening:
             apply { [engine, clock] () throws(CommandEngineError) in try engine.cancelListening(now: clock.now()) }
@@ -545,23 +839,34 @@ public final class CommandSession: ObservableObject {
         // Presentation is cleared when the request actually starts: a late
         // report of the outstanding dispatch still belongs to the old one.
         afterOutstandingDispatch { [weak self] in
-            guard let self, self.status.isActive else { return }
+            guard let self, self.status.isActive, self.admits(scope, modelFirst: modelFirst) else { return }
             if self.status.state != .ready, self.status.state != .interrupted { self.escape() }
             self.modelFirstTask = modelFirst
-            self.beginRequest()
+            guard self.beginRequest(instruction: text) else { return }
             self.apply { [engine, clock] () throws(CommandEngineError) in
                 try engine.submitRequest(text, source: .typed, modelFirst: modelFirst, now: clock.now())
             }
         }
     }
 
-    /// Push to talk began (the panel button or the talk shortcut).
+    /// Push to talk began (the panel button or the talk shortcut). Listening
+    /// is bound to the ``requestScope`` of this moment: its transcript is
+    /// submitted only while that scope still holds. Speech for a correction
+    /// keeps the stopped goal until the correction is taken up: cancelling,
+    /// a recognition failure, a timeout or a transcript the engine does not
+    /// take up leave it as it was (resumable if the engine allows it).
     public func beginListening() {
         guard status.isActive else { return }
+        let scope = requestScope
         if status.state.isActing || status.state == .awaitingApproval { escape() }
         afterOutstandingDispatch { [weak self] in
-            guard let self, self.status.state == .ready || self.status.state == .interrupted else { return }
-            self.apply { [engine, clock] () throws(CommandEngineError) in try engine.beginListening(now: clock.now()) }
+            guard let self, self.status.state == .ready || self.status.state == .interrupted, scope == self.requestScope else { return }
+            self.listeningScope = scope
+            // Superseded work is never kept, so it can never be resumed.
+            let keep = scope.isCorrection && !self.requestSuperseded
+            self.apply { [engine, clock] () throws(CommandEngineError) in
+                keep ? try engine.beginListeningKeepingTask(now: clock.now()) : try engine.beginListening(now: clock.now())
+            }
         }
     }
 
@@ -574,15 +879,26 @@ public final class CommandSession: ObservableObject {
         apply { [engine, clock] () throws(CommandEngineError) in try engine.releaseListening(now: clock.now()) }
     }
 
-    /// The final transcript. Takes the same path as typed text.
+    /// The final transcript. Takes the same path as typed text. A transcript
+    /// the engine does not take up (it came after the finalization deadline,
+    /// or it was refused while the stopped goal was kept for it) changes
+    /// nothing here either: the stopped goal, its correction context and an
+    /// armed correction stay as they were. Nothing is put back afterwards, so
+    /// whatever ends or replaces the work meanwhile (an engine error, or Stop
+    /// or a new request from an observer) is never undone.
     public func submitTranscript(_ text: String, modelFirst: Bool = false) {
         guard status.isActive, status.state == .listening else { return }
+        // Speech for a correction dropped meanwhile is discarded, never a new goal.
+        guard admits(listeningScope, modelFirst: modelFirst) else { return cancelListening() }
         dropQueuedAction()
-        modelFirstTask = modelFirst
-        beginRequest()
-        apply { [engine, clock] () throws(CommandEngineError) in
+        apply({ [engine, clock] () throws(CommandEngineError) in
             try engine.submitRequest(text, source: .voice, modelFirst: modelFirst, now: clock.now())
-        }
+        }, prepare: { d in
+            // Only a transcript the engine took up starts a new request.
+            guard d.reason != .voiceFailed, d.state != .interrupted else { return true }
+            self.modelFirstTask = modelFirst
+            return self.beginRequest(instruction: text)
+        })
     }
 
     public func cancelListening() {
@@ -654,10 +970,12 @@ public final class CommandSession: ObservableObject {
     /// Resumes an interrupted task from a fresh query. Refused when an effect may have happened.
     public func resume() {
         guard !requestSuperseded, status.state == .interrupted else { return }
+        // Resuming the stopped goal gives up its correction.
+        cancelCorrection()
         // The core refuses resume until an outstanding dispatch is reported.
         afterOutstandingDispatch { [weak self] in
             guard let self, self.status.state == .interrupted else { return }
-            self.beginRequest(resuming: true)
+            guard self.beginRequest(resuming: true) else { return }
             self.apply { [engine, clock] () throws(CommandEngineError) in try engine.resume(now: clock.now()) }
         }
     }
@@ -689,6 +1007,17 @@ public final class CommandSession: ObservableObject {
         if !samePair || !available {
             generationChanges += 1
             refreshOffer()
+            // A correction is bound to the selection and its availability: dropped now, before suspending.
+            cancelCorrection()
+        } else if binding?.capabilities.imageInput.isVerified != true, narrowImageConsent() {
+            // Image support lost for the same pair: narrowed now, before
+            // suspending, so nothing admitted meanwhile uses the wider grant.
+            // The engine is told as `remoteSelected` tells it: it requests no
+            // image, and other text-only model work keeps running.
+            let ids = remoteBinding
+            apply { [engine, clock] () throws(CommandEngineError) in
+                try engine.setRemote(connectionID: ids.0, modelID: ids.1, available: available, supportsImages: false, now: clock.now())
+            }
         }
         let sequencer = sequencer, me = sequencerID
         await enqueueRemote { [weak self] in
@@ -742,6 +1071,7 @@ public final class CommandSession: ObservableObject {
         if selectionChanged || !images || !remote.isAvailable { cancelImageAcquisition() }
         if selectionChanged || !remote.isAvailable {
             forgetExchange()
+            dropCorrections()
             remote.consentsToText = false
             remote.consentsToImages = false
             remote.reviewsText = false
@@ -750,7 +1080,10 @@ public final class CommandSession: ObservableObject {
         }
         // The core re-validates flags for the same pair: losing image support
         // clears image consent for good (it does not return with the flag).
-        if !images { remote.consentsToImages = false }
+        // Consent actually narrowed is handled like the manual opt-out: the
+        // follow-up exchange, any correction armed under the wider grant and
+        // a corrected task end. Usually already done before the selection was queued.
+        if !images { narrowImageConsent() }
         let available = remote.isAvailable
         // Availability can change without changing either ID. The engine
         // otherwise preserves its grant even after the UI has withdrawn it.
@@ -788,7 +1121,10 @@ public final class CommandSession: ObservableObject {
     /// - Throws: `.superseded` when the offer is stale (show a new prompt with
     ///   the current offer), `.cancelled` when the calling task was cancelled
     ///   (nothing is granted; the offer stays usable unless the coordinator
-    ///   had already recorded the grant), `.noSelection` without remote help,
+    ///   had already recorded the grant), `.requestInFlight` when images
+    ///   would be added while a corrected task still holds its correction
+    ///   context (nothing is granted; checked again at every step, and a
+    ///   grant the coordinator already recorded is withdrawn), `.noSelection` without remote help,
     ///   `.consentRequired` when the engine refused the grant.
     public func grantConsent(_ offer: CommandConsentOffer, allowingImages: Bool,
                              reviewingText: Bool = true) async throws(ProviderFailure) {
@@ -802,6 +1138,10 @@ public final class CommandSession: ObservableObject {
             remote.reviewsText = reviewingText
             return
         }
+        // Adding images would drop the corrected task's context while that
+        // task can still continue, or become resumable once its dispatch is
+        // reported. Removing them is never held back.
+        if widensOverCorrection(images) { throw .requestInFlight }
 
         let cancelled = OSAllocatedUnfairLock(initialState: false)
         if remote.consentsToImages && !images {
@@ -816,6 +1156,7 @@ public final class CommandSession: ObservableObject {
             guard let self else { return .cancelled }
             // Everything queued earlier has now been applied.
             if let failure = await self.grantRefusal(offer, cancelled: cancelled) { return failure }
+            if await self.widensOverCorrection(images) { return .requestInFlight }
             guard await self.ownsCoordinator() else { return .superseded }
             do throws(ProviderFailure) {
                 try await assistant.grantConsent(targetToken: offer.targetToken, allowsImages: images,
@@ -850,6 +1191,7 @@ public final class CommandSession: ObservableObject {
         // Withdrawn now: a capture in progress never reaches the screenshot.
         cancelImageAcquisition()
         forgetExchange()
+        dropCorrections()
         remote.consentsToText = false
         remote.consentsToImages = false
         remote.reviewsText = false
@@ -890,12 +1232,16 @@ public final class CommandSession: ObservableObject {
     private func commitGrant(_ offer: CommandConsentOffer, images: Bool, reviewingText: Bool,
                              cancelled: OSAllocatedUnfairLock<Bool>) -> ProviderFailure? {
         if let refusal = grantRefusal(offer, cancelled: cancelled) { return refusal }
+        // A corrected task resumed, or a correction started, while the coordinator recorded the grant.
+        if widensOverCorrection(images) { return .requestInFlight }
         let ids = remoteBinding
         let decision = apply { [engine, clock] () throws(CommandEngineError) in
             try engine.setConsent(connectionID: ids.0, modelID: ids.1, text: true, images: images, now: clock.now())
         }
         guard let decision, decision.reason == .consentChanged else { return .consentRequired }
         forgetExchange()
+        // A correction is bound to the grant it was armed under.
+        dropCorrections()
         remote.consentsToText = true
         remote.consentsToImages = decision.flags.contains(.includeImage)
         if !remote.consentsToImages { cancelImageAcquisition() }
@@ -909,6 +1255,7 @@ public final class CommandSession: ObservableObject {
         guard status.isActive, lastSessionID == offer.sessionID, targetToken == offer.targetToken else { return }
         cancelImageAcquisition()
         forgetExchange()
+        dropCorrections()
         remote.consentsToText = false
         remote.consentsToImages = false
         remote.reviewsText = false
@@ -982,34 +1329,52 @@ public final class CommandSession: ObservableObject {
     ///
     /// - Parameter annotate: Presentation that belongs to this decision (a
     ///   provider failure, how a review ended), published with it, never after.
+    /// - Parameter prepare: Runs once the decision's own bookkeeping is done,
+    ///   before it is reported and published (a request the engine took up
+    ///   clears the previous one's presentation). Preparing may publish, and
+    ///   so re-enter: it returns false when the request it began was
+    ///   superseded meanwhile, and the decision is then never presented.
     @discardableResult
     private func apply(_ call: () throws(CommandEngineError) -> CommandDecision,
-                       annotate: ((inout CommandStatus) -> Void)? = nil) -> CommandDecision? {
+                       annotate: ((inout CommandStatus) -> Void)? = nil,
+                       prepare: ((CommandDecision) -> Bool)? = nil) -> CommandDecision? {
+        applyDepth += 1
+        let result: CommandDecision?
         do throws(CommandEngineError) {
             let decision = try call()
-            handle(decision, annotate: annotate)
-            return decision
+            if let latest = lastDecision, decision.repeats(latest) {
+                // Nothing to do (the current mode again, unchanged capabilities
+                // from an observer): handling it would only displace the
+                // decision it repeats, which may still be in progress.
+                onDecision?(decision)
+            } else {
+                lastDecision = decision
+                handle(decision, annotate: annotate, prepare: prepare)
+            }
+            result = decision
         } catch {
             fail(error)
-            return nil
+            result = nil
         }
+        applyDepth -= 1
+        if applyDepth == 0 { dropCorrectionOutsideMode() }
+        return result
     }
 
-    private func handle(_ d: CommandDecision, annotate: ((inout CommandStatus) -> Void)? = nil) {
+    /// Engine calls in progress (an observer can re-enter `apply`).
+    private var applyDepth = 0
+
+    /// Settles the decision's own bookkeeping, then prepares, reports and
+    /// publishes it. Preparing, reporting and publishing may re-enter (Stop
+    /// or a new request from an observer): a decision handled meanwhile is
+    /// newer and owns the session, so the rest of this one is skipped.
+    private func handle(_ d: CommandDecision, annotate: ((inout CommandStatus) -> Void)? = nil,
+                        prepare: ((CommandDecision) -> Bool)? = nil) {
+        let entry = decisionSerial
+        settle(d)
+        guard entry == decisionSerial, prepare?(d) ?? true, entry == decisionSerial else { return superseded(d) }
         onDecision?(d)
-        // A text review is only good while the engine still waits for exactly
-        // that payload: any newer generation or any end of the task drops it.
-        if let review = textReview, d.generation != review.generation || (!d.isStale && d.state != .resolving) {
-            dropReview()
-        }
-        applyCleanup(d.cleanup)
-        // Only a decision that ends the work retires its generation; moving on
-        // to newer acting work does not (a takeover of it is still to be heard).
-        if !d.state.isActing, d.state != .awaitingApproval, d.generation >= retiredGeneration ?? 0 {
-            retiredGeneration = d.generation
-        }
-        syncGate(state: d.state, generation: d.generation)
-        schedule(d.deadline)
+        guard entry == decisionSerial else { return superseded(d) }
 
         // The whole decision is published at once: observers that act on a
         // state (the app ends the session on `inactive`) always see its own
@@ -1037,17 +1402,13 @@ public final class CommandSession: ObservableObject {
             }
             annotate?(&next)
         }
-        decisionSerial &+= 1
-        let serial = decisionSerial
-        status = next
+        let superseded = publish(next)
         guard !d.isStale else { return }
         // Publishing may re-enter (Stop from an observer): a newer decision
-        // then owns the presentation. A PERFORM is still always run, because
-        // its dispatch must be reported (the gate refuses it if it is stale).
-        let superseded = serial != decisionSerial
+        // then owns the presentation. A PERFORM was dispatched when settled.
 
         switch d.effect {
-        case .none, .complete, .interrupted:
+        case .none, .complete, .interrupted, .perform:
             break
         case .highlight:
             if !superseded { showHighlight(d) }
@@ -1059,20 +1420,88 @@ public final class CommandSession: ObservableObject {
             if !superseded || target != nil { releaseSession() }
         case .queryElements, .readFacts, .prepareDispatch, .verify, .preparePayload:
             if !superseded { spawn(cancellable: true) { [weak self] in await self?.run(d) } }
-        case .perform:
-            if let action = d.action { lastPerformed = (action, d.direction, d.elementID) }
-            // Outstanding for every session until reported.
-            let sequencer = sequencer
-            let dispatch = sequencer.beginDispatch()
-            let task = spawn { [weak self] in
-                await self?.perform(d)
-                sequencer.endDispatch(dispatch)
-            }
-            sequencer.track(dispatch, task)
-            performs[d.actionID] = task
         case .transmit:
             if !superseded { transmit(d) }
         }
+    }
+
+    /// The decision's own bookkeeping, done before any observer hears of it,
+    /// so that one replacing the work (Stop, a new request) never skips it
+    /// and it never lands on that newer work. A PERFORM is outstanding from
+    /// here on: a request an observer starts waits for its report (the gate
+    /// refuses the dispatch if it is stale, and it is always reported). Then
+    /// its cleanup, gate and deadline. A cleanup step can publish or call a
+    /// hook: a decision handled meanwhile is newer and owns the rest.
+    private func settle(_ d: CommandDecision) {
+        if d.effect == .perform, !d.isStale { dispatch(d) }
+        let entry = decisionSerial
+        // A text review is only good while the engine still waits for exactly
+        // that payload: any newer generation or any end of the task drops it.
+        if let review = textReview, d.generation != review.generation || (!d.isStale && d.state != .resolving) {
+            dropReview()
+        }
+        guard entry == decisionSerial, applyCleanup(d.cleanup) else { return }
+        // Only a decision that ends the work retires its generation; moving on
+        // to newer acting work does not (a takeover of it is still to be heard).
+        if !d.state.isActing, d.state != .awaitingApproval, d.generation >= retiredGeneration ?? 0 {
+            retiredGeneration = d.generation
+        }
+        syncGate(state: d.state, generation: d.generation)
+        schedule(d.deadline)
+        listeningKeepsTask = d.state == .listening && d.flags.contains(.resumable)
+    }
+
+    /// A newer decision was handled while `d` was settled, prepared or
+    /// reported, and owns the session and its presentation. Only an end is
+    /// still carried out, unless that newer decision released the session.
+    private func superseded(_ d: CommandDecision) {
+        if d.effect == .ended, target != nil { releaseSession() }
+    }
+
+    /// Runs a PERFORM. Outstanding for every session until reported.
+    private func dispatch(_ d: CommandDecision) {
+        if let action = d.action { lastPerformed = (action, d.direction, d.elementID) }
+        let sequencer = sequencer
+        let dispatch = sequencer.beginDispatch()
+        let task = spawn { [weak self] in
+            await self?.perform(d)
+            sequencer.endDispatch(dispatch)
+        }
+        sequencer.track(dispatch, task)
+        performs[d.actionID] = task
+    }
+
+    /// Publishes the status of a new decision.
+    /// - Returns: Whether an observer published a newer one meanwhile (see ``store(_:)``).
+    private func publish(_ next: CommandStatus) -> Bool {
+        decisionSerial &+= 1
+        return store(next)
+    }
+
+    /// Stores `next`, unless an observer publishes a newer decision while it
+    /// is delivered: `@Published` delivers a value before storing it, so this
+    /// store would overwrite that decision (Stop would leave the session
+    /// active). The newer status is put back instead. An end stays as
+    /// published when the newer decision only ends the ended session again
+    /// (the app stops the session it sees end).
+    /// - Returns: Whether a newer decision was published meanwhile.
+    @discardableResult
+    private func store(_ next: CommandStatus) -> Bool {
+        var serial = decisionSerial
+        status = next
+        guard serial != decisionSerial else {
+            newestStatus = status
+            return false
+        }
+        if next.state == .inactive, newestStatus.state == .inactive {
+            newestStatus = status
+            return true
+        }
+        repeat {
+            serial = decisionSerial
+            status = newestStatus
+        } while serial != decisionSerial
+        return true
     }
 
     private static func record(_ d: CommandDecision, in status: inout CommandStatus) {
@@ -1090,7 +1519,9 @@ public final class CommandSession: ObservableObject {
     /// only when the engine says the interrupted work had no effect
     /// (`RESUMABLE`), or when the user starts a new request or resumes.
     private static func applyOutcomeFlags(_ d: CommandDecision, to status: inout CommandStatus) {
-        let interruption = d.effect == .interrupted || d.reason == .interrupted || d.reason == .resumeNotAllowed
+        // A draft spoken for a correction ended and returned to the task it kept.
+        let returned = d.state == .interrupted && d.flags.contains(.resumable)
+        let interruption = d.effect == .interrupted || d.reason == .interrupted || d.reason == .resumeNotAllowed || returned
         if d.flags.contains(.uncertainEffect) {
             status.effectUncertain = true
         } else if interruption, d.flags.contains(.resumable) {
@@ -1103,31 +1534,56 @@ public final class CommandSession: ObservableObject {
         }
     }
 
-    /// Clears per-request presentation before a new request or resume.
-    private func beginRequest(resuming: Bool = false) {
+    /// Clears per-request presentation before a new request or resume. The
+    /// request's own state is set first and published last: each publication
+    /// can re-enter, and Stop or a newer request from an observer then owns
+    /// the session. That tears down or replaces this state, and nothing more
+    /// of this request is published or started.
+    /// - Parameter instruction: The new request's text (nil when resuming).
+    /// - Returns: Whether the request still begins (false: superseded).
+    @discardableResult
+    private func beginRequest(resuming: Bool = false, instruction: String? = nil) -> Bool {
+        requestEpoch &+= 1
+        let request = requestEpoch
         requestSuperseded = false
-        var next = status
-        if !resuming { next.verifiedSteps = 0 }
-        next.modelExplanation = nil
-        next.providerFailure = nil
-        next.accessibilityFailure = nil
-        next.engineError = nil
-        next.effectUncertain = false
-        next.payloadReviewEnd = nil
-        status = next
-        clearMeasurements()
-        candidates = []
+        let corrected = resuming ? nil : takeCorrection()
         payload = nil
         payloadImage = nil
+        observedFocus = .unknown
+        lastPerformed = nil
         if !resuming {
             taskSentImage = false
             priorOutcomes = []
-            let context = modelFirstTask && remote.consentsToText ? previousExchange : nil
-            forgetExchange()
-            taskContext = context
+            // A correction carries its own context, never an earlier exchange.
+            taskContext = corrected == nil && modelFirstTask && remote.consentsToText ? previousExchange : nil
+            previousExchange = nil
+            taskGoal = modelFirstTask ? instruction?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+            taskCorrection = corrected?.0
         }
-        observedFocus = .unknown
-        lastPerformed = nil
+        let publications: [() -> Void] = [
+            { if self.armedCorrection == nil, self.correction != nil { self.correction = nil } },
+            {
+                // Read now: a decision handled by an observer is never overwritten.
+                var next = self.status
+                if !resuming { next.verifiedSteps = 0 }
+                next.modelExplanation = nil
+                next.providerFailure = nil
+                next.accessibilityFailure = nil
+                next.engineError = nil
+                next.effectUncertain = false
+                next.payloadReviewEnd = nil
+                self.store(next)
+            },
+            { self.clearMeasurements() },
+            { if !self.candidates.isEmpty { self.candidates = [] } },
+            { if !resuming, self.hasFollowUpContext { self.hasFollowUpContext = false } },
+            { if !resuming, self.correctedGoal != corrected?.1 { self.correctedGoal = corrected?.1 } },
+        ]
+        for publish in publications {
+            publish()
+            guard request == requestEpoch, status.isActive else { return false }
+        }
+        return true
     }
 
     /// Reports the verified step to the model's next request
@@ -1140,24 +1596,36 @@ public final class CommandSession: ObservableObject {
         priorOutcomes = Array((priorOutcomes + [outcome]).suffix(ProviderRequestLimits.priorOutcomeCount))
     }
 
-    private func applyCleanup(_ cleanup: CommandCleanup) {
-        if cleanup.contains(.hideHighlight) { highlight = nil }
-        if cleanup.contains(.discardApproval) || cleanup.contains(.discardPayload) { dropReview() }
-        if cleanup.contains(.discardApproval) { approval = nil }
-        if cleanup.contains(.discardPayload) { payload = nil }
-        if cleanup.contains(.cancelProvider) { cancelRemoteWork() }
-        if cleanup.contains(.cancelAudio) { onCancelAudio?() }
-        if cleanup.contains(.releaseCapture) { onReleaseCapture?() }
+    /// Applies `cleanup` in order. A step can publish or call a hook, and so
+    /// re-enter: once a newer decision is handled meanwhile, the remaining
+    /// steps would clean up that newer work, and are skipped.
+    /// - Returns: Whether no newer decision was handled meanwhile.
+    private func applyCleanup(_ cleanup: CommandCleanup) -> Bool {
+        let steps: [(CommandCleanup, () -> Void)] = [
+            (.hideHighlight, { self.highlight = nil }),
+            ([.discardApproval, .discardPayload], { self.dropReview() }),
+            (.discardApproval, { self.approval = nil }),
+            (.discardPayload, { self.payload = nil }),
+            (.cancelProvider, { self.cancelRemoteWork() }),
+            (.cancelAudio, { self.onCancelAudio?() }),
+            (.releaseCapture, { self.onReleaseCapture?() }),
+        ]
+        let entry = decisionSerial
+        for (flags, step) in steps where !cleanup.isDisjoint(with: flags) {
+            guard entry == decisionSerial else { return false }
+            step()
+        }
+        return entry == decisionSerial
     }
 
     private func fail(_ error: CommandEngineError) {
+        lastDecision = nil
         var next = status
         next.engineError = error
         if error.isFatal {
             gate.end()
             next.state = .inactive
-            decisionSerial &+= 1
-            status = next
+            _ = publish(next)
             releaseSession()
             return
         }
@@ -1169,8 +1637,7 @@ public final class CommandSession: ObservableObject {
         next.state = current.state
         next.mode = current.mode
         next.generation = current.generation
-        decisionSerial &+= 1
-        status = next
+        _ = publish(next)
         if let review = textReview, review.generation != current.generation || current.state != .resolving { dropReview() }
         syncGate(state: current.state, generation: current.generation)
         if !current.state.isActing, current.state != .awaitingApproval { approval = nil }
@@ -1626,7 +2093,8 @@ public final class CommandSession: ObservableObject {
         let mapping = CommandRemotePayload(request: request, candidates: ids, elements: elements, image: image?.image,
                                            priorOutcomes: priorOutcomes, allowsUnquotedText: modelFirstTask,
                                            mode: modelFirstTask ? d.mode : nil, focus: observedFocus,
-                                           partialElements: d.flags.contains(.partialElements), previousExchange: taskContext)
+                                           partialElements: d.flags.contains(.partialElements), previousExchange: taskContext,
+                                           correction: modelFirstTask ? taskCorrection : nil)
         let draft = mapping.draft
         let sequencer = sequencer, me = sequencerID
         let result = await enqueueRemote { [weak self] () async -> Result<PreparedProviderRequest, ProviderFailure>? in
@@ -1973,6 +2441,8 @@ public final class CommandSession: ObservableObject {
         cancelWork()
         if assistant != nil, targetToken != nil { enqueueGenerationChange { await $0.endScope() } }
         forgetExchange()
+        dropCorrections()
+        taskGoal = nil
         remote.consentsToText = false
         remote.consentsToImages = false
         remote.reviewsText = false
@@ -2077,4 +2547,18 @@ public final class CommandSession: ObservableObject {
 
     /// The next transient-geometry retry, in engine time.
     var scheduledGeometryRetry: UInt64? { geometryRetryDeadline }
+}
+
+private extension CommandDecision {
+    /// Whether this decision only reports again the work `latest` reported:
+    /// it asks for nothing, cleans nothing up and keeps the session (or its
+    /// absence: an end names the session it ended), generation, state, mode,
+    /// deadline and resumability (the current mode chosen again, unchanged
+    /// capabilities).
+    func repeats(_ latest: CommandDecision) -> Bool {
+        effect == .none && reason == .none && cleanup.isEmpty && capability == nil
+            && flags.subtracting(.resumable).isEmpty && flags.contains(.resumable) == latest.flags.contains(.resumable)
+            && (sessionID == latest.sessionID || state == .inactive) && generation == latest.generation
+            && state == latest.state && mode == latest.mode && deadline == latest.deadline
+    }
 }

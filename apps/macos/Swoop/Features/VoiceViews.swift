@@ -31,13 +31,16 @@ struct RequestSectionView: View {
                 MicrophoneIndicator(phase: pushToTalk.phase)
             }
 
+            if let command = model.command {
+                CorrectionView(controller: model.controller, command: command)
+            }
+
             HStack(spacing: 8) {
                 TextField("Type a request", text: Binding(
                     get: { model.draft },
                     set: { value in
                         guard model.draft != value else { return }
-                        model.draft = value
-                        model.command?.draftEdited()
+                        model.draftEdited(value)
                         // Typing takes over from hands-free at once.
                         model.typingTookOver()
                     }

@@ -368,7 +368,7 @@ final class FakeSettingsWindow: CommandAccessibility, @unchecked Sendable {
     private var _snapshots = 0
     private var _lastGeneration: UInt64?
     private var _fault: (from: Int, EvidenceFault)?
-    private var _hook: (at: Int, run: @MainActor () -> Void)?
+    private var _hook: (at: Int, run: @MainActor () async -> Void)?
     private var _hookRan = false
     private var _revision: UInt64 = 0
 
@@ -386,7 +386,9 @@ final class FakeSettingsWindow: CommandAccessibility, @unchecked Sendable {
         set { lock.withLock { _fault = newValue } }
     }
 
-    func hook(atSnapshot index: Int, _ run: @escaping @MainActor () -> Void) {
+    /// Runs `run` during the given (1-based) snapshot call, which waits for it:
+    /// the engine's query stays pending meanwhile.
+    func hook(atSnapshot index: Int, _ run: @escaping @MainActor () async -> Void) {
         lock.withLock { _hook = (index, run) }
     }
 
@@ -409,11 +411,11 @@ final class FakeSettingsWindow: CommandAccessibility, @unchecked Sendable {
     func endScope() async {}
 
     func snapshot(generation: UInt64, geometry: AccessibilityGeometry) async -> Result<AccessibilitySnapshot, AccessibilityFailure> {
-        let (index, fault, hook) = lock.withLock { () -> (Int, EvidenceFault?, (@MainActor () -> Void)?) in
+        let (index, fault, hook) = lock.withLock { () -> (Int, EvidenceFault?, (@MainActor () async -> Void)?) in
             _snapshots += 1
             _lastGeneration = generation
             let fault = _fault.flatMap { _snapshots >= $0.from ? $0.1 : nil }
-            var hook: (@MainActor () -> Void)?
+            var hook: (@MainActor () async -> Void)?
             if let pending = _hook, pending.at == _snapshots {
                 hook = pending.run
                 _hook = nil

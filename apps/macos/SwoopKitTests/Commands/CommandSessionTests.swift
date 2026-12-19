@@ -1,3 +1,4 @@
+import Combine
 import CoreGraphics
 import Foundation
 import Testing
@@ -645,6 +646,90 @@ struct CommandSessionTests {
         #expect(audioCancelled == 1)
     }
 
+    /// Listening released and its finalization window just closed: a
+    /// transcript submitted now is refused (the session's timer has not run).
+    private func lateTranscriptWindow(_ h: CommandHarness) async throws {
+        h.session.beginListening()
+        await h.session.settle()
+        h.session.releaseListening()
+        await h.session.settle()
+        h.clock.advance(to: try #require(h.session.scheduledDeadline))
+        try #require(h.session.status.state == .listening)
+    }
+
+    @Test("A new request from an observer of a late transcript is kept: the refused transcript never overwrites it")
+    func reentrantRequestOnLateTranscript() async throws {
+        let h = try CommandHarness()
+        await h.start()
+        try await lateTranscriptWindow(h)
+        var started = false
+        let observer = h.session.$status.sink { status in
+            guard status.reason == .voiceFailed, !started else { return }
+            started = true
+            MainActor.assumeIsolated { h.session.submit("show me the search field") }
+        }
+        h.session.submitTranscript("scroll down")
+        observer.cancel()
+        #expect(started)
+        await h.session.settle()
+        #expect(h.session.status.state == .ready)
+        #expect(h.session.status.reason == .located, "the observer's request ran to its end")
+        #expect(h.session.highlight?.label == "Search")
+        #expect(h.session.status.engineError == nil)
+        #expect(h.mutations.isEmpty)
+    }
+
+    @Test("Stop from an observer as a spoken request begins ends it: the request's decision is never handled")
+    func reentrantStopAsSpokenRequestBegins() async throws {
+        let h = try CommandHarness()
+        await h.startActing()
+        await h.submit("focus search")
+        try #require(h.session.status.verifiedSteps == 1)
+        h.session.beginListening()
+        await h.session.settle()
+        try #require(h.session.status.state == .listening)
+        var stopped = false
+        // The first status published for the transcript is the new request's
+        // cleared presentation, before its decision is handled.
+        let observer = h.session.$status.sink { status in
+            guard status.verifiedSteps == 0, !stopped else { return }
+            stopped = true
+            MainActor.assumeIsolated { h.session.stop() }
+        }
+        let decisions = h.decisions.count
+        h.session.submitTranscript("scroll down")
+        observer.cancel()
+        #expect(stopped)
+        #expect(h.session.status.state == .inactive, "Stop is never overwritten by the request it ended")
+        #expect(h.session.status.reason == .stopped)
+        #expect(h.decisions.dropFirst(decisions).map(\.effect) == [.ended], "the transcript's own decision was never handled")
+        await h.session.settle()
+        #expect(h.session.status.state == .inactive)
+        #expect(h.mutations == [.setFocused], "nothing was scrolled")
+    }
+
+    @Test("A late transcript changes nothing; one the grammar refuses still replaces the previous task")
+    func lateAndRefusedTranscripts() async throws {
+        let h = try CommandHarness()
+        await h.startActing()
+        await h.submit("focus search")
+        try #require(h.session.status.verifiedSteps == 1)
+        try await lateTranscriptWindow(h)
+        h.session.submitTranscript("scroll down")
+        #expect(h.session.status.reason == .voiceFailed)
+        #expect(h.session.status.state == .ready)
+        #expect(h.session.status.verifiedSteps == 1, "nothing of a new request began")
+
+        h.session.beginListening()
+        await h.session.settle()
+        h.session.submitTranscript("type \u{202E}evil")
+        #expect(h.session.status.reason == .literalControlCharacter)
+        #expect(h.session.status.state == .ready)
+        #expect(h.session.status.verifiedSteps == 0, "the engine took the transcript up and discarded the previous task")
+        await h.session.settle()
+        #expect(h.mutations == [.setFocused])
+    }
+
     // MARK: Remote assistance
 
     @Test("Without consent an unrecognized request stays local; nothing is sent")
@@ -893,5 +978,178 @@ extension CommandSessionTests {
         #expect(h.session.highlight?.isModelProposed == true)
         #expect(h.session.approval == nil)
         #expect(h.mutations.isEmpty)
+    }
+}
+
+// MARK: - Re-entrant observers
+
+/// Observers (`onDecision` and `$status`) may call back into the session while
+/// a decision is prepared, reported or published. A call that only repeats the
+/// engine's current work never displaces that decision. One that replaces the
+/// work does, but only after the decision's own bookkeeping is done: its
+/// cleanup, its PERFORM's outstanding dispatch and the end of the session.
+@Suite("Command session: re-entrant observers")
+@MainActor
+struct CommandReentrancyTests {
+    /// Where an observer re-enters while a decision is handled.
+    enum Reentry: String, CaseIterable, Sendable {
+        /// A spoken request's cleared presentation, published before its decision is handled.
+        case preparing
+        /// `onDecision` for the decision.
+        case observing
+        /// The decision's status as it is published.
+        case publishing
+    }
+
+    /// Calls that change nothing the engine is doing.
+    enum Repeat: String, CaseIterable, Sendable {
+        case currentMode, sameCapabilities
+    }
+
+    enum Follow: String, CaseIterable, Sendable {
+        case request, listening
+    }
+
+    private static func call(_ call: Repeat, _ h: CommandHarness) {
+        switch call {
+        case .currentMode: h.session.setMode(.guide)
+        case .sameCapabilities: h.session.updateCapabilities(CommandHarness.capabilities)
+        }
+    }
+
+    @Test("The current mode or unchanged capabilities from an observer never drop a spoken request's step",
+          arguments: Reentry.allCases, Repeat.allCases)
+    func repeatKeepsRequest(reentry: Reentry, call: Repeat) async throws {
+        let h = try CommandHarness()
+        await h.start()
+        h.session.beginListening()
+        await h.session.settle()
+        try #require(h.session.status.state == .listening)
+        var armed = false
+        var calls = 0
+        let record = h.session.onDecision
+        h.session.onDecision = { d in
+            record?(d)
+            guard reentry == .observing, armed, d.state == .resolving else { return }
+            armed = false
+            calls += 1
+            Self.call(call, h)
+        }
+        let observer = h.session.$status.sink { status in
+            let at: CommandState = reentry == .preparing ? .listening : .resolving
+            guard reentry != .observing, armed, status.state == at else { return }
+            armed = false
+            calls += 1
+            MainActor.assumeIsolated { Self.call(call, h) }
+        }
+        armed = true
+        h.session.submitTranscript("show me the search field")
+        observer.cancel()
+        #expect(calls == 1)
+        await h.session.settle()
+        #expect(h.session.status.reason == .located, "the request's own step ran")
+        #expect(h.session.highlight?.label == "Search")
+        #expect(h.session.status.engineError == nil)
+        #expect(h.mutations.isEmpty)
+    }
+
+    @Test("A refused late transcript cancels audio even when an observer of its decision starts a new request")
+    func cleanupBeforeObservers() async throws {
+        let h = try CommandHarness()
+        await h.start()
+        var audioCancelled = 0
+        h.session.onCancelAudio = { audioCancelled += 1 }
+        h.session.beginListening()
+        await h.session.settle()
+        h.session.releaseListening()
+        await h.session.settle()
+        h.clock.advance(to: try #require(h.session.scheduledDeadline))
+        try #require(h.session.status.state == .listening)
+        var started = false
+        let record = h.session.onDecision
+        h.session.onDecision = { d in
+            record?(d)
+            guard d.reason == .voiceFailed, !started else { return }
+            started = true
+            h.session.submit("show me the search field")
+        }
+        h.session.submitTranscript("scroll down")
+        #expect(started)
+        #expect(audioCancelled == 1, "the refused transcript's CANCEL_AUDIO was applied")
+        await h.session.settle()
+        #expect(audioCancelled == 1, "and never replayed on the newer request")
+        #expect(h.session.status.reason == .located, "the observer's request ran to its end")
+        #expect(h.session.highlight?.label == "Search")
+        #expect(h.session.status.engineError == nil)
+    }
+
+    @Test("The end of a session releases it even when an observer of the end updates capabilities",
+          arguments: [Reentry.observing, .publishing])
+    func endReleasesSession(reentry: Reentry) async throws {
+        let h = try CommandHarness()
+        await h.start()
+        await h.submit("show me the search field")
+        try #require(h.session.highlight != nil)
+        var called = false
+        let record = h.session.onDecision
+        h.session.onDecision = { d in
+            record?(d)
+            guard reentry == .observing, d.effect == .ended, !called else { return }
+            called = true
+            h.session.updateCapabilities(CommandHarness.capabilities)
+        }
+        let observer = h.session.$status.sink { status in
+            guard reentry == .publishing, status.state == .inactive, !called else { return }
+            called = true
+            MainActor.assumeIsolated { h.session.updateCapabilities(CommandHarness.capabilities) }
+        }
+        h.session.targetLost()
+        observer.cancel()
+        #expect(called)
+        #expect(h.session.status.state == .inactive)
+        #expect(h.session.status.reason == .targetLost)
+        #expect(h.session.target == nil, "the session was released")
+        #expect(h.session.highlight == nil)
+        #expect(h.scene.gate.state.cancellation != nil)
+        await h.session.settle()
+        #expect(h.session.target == nil)
+    }
+
+    @Test("A request or listening started by an observer of a PERFORM waits for its dispatch to be reported",
+          arguments: [Reentry.observing, .publishing], Follow.allCases)
+    func performOutstandingBeforeObservers(reentry: Reentry, follow: Follow) async throws {
+        let h = try CommandHarness()
+        await h.startActing()
+        var called = false
+        let next = {
+            called = true
+            switch follow {
+            case .request: h.session.submit("scroll down")
+            case .listening: h.session.beginListening()
+            }
+        }
+        let record = h.session.onDecision
+        h.session.onDecision = { d in
+            record?(d)
+            guard reentry == .observing, d.effect == .perform, !called else { return }
+            next()
+        }
+        let observer = h.session.$status.sink { status in
+            guard reentry == .publishing, status.effect == .perform, !called else { return }
+            MainActor.assumeIsolated { next() }
+        }
+        h.session.submit("focus search")
+        await h.session.settle()
+        observer.cancel()
+        #expect(called)
+        #expect(h.session.status.engineError == nil, "nothing reached the core while the dispatch was outstanding")
+        #expect(!h.session.hasUnreportedDispatch)
+        switch follow {
+        case .request:
+            #expect(h.session.status.reason == .verified, "the observer's request ran once the dispatch was reported")
+            #expect(h.mutations.last == .increment)
+        case .listening:
+            #expect(h.session.status.state == .listening)
+        }
     }
 }

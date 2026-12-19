@@ -9,7 +9,7 @@ struct CommandEngineTests {
     @Test("The linked core speaks the command ABI this app was built for")
     func abiVersion() throws {
         #expect(CommandEngine.linkedABIVersion == CommandEngine.expectedABIVersion)
-        #expect(CommandEngine.expectedABIVersion == 10)
+        #expect(CommandEngine.expectedABIVersion == 11)
         _ = try CommandEngine()
     }
 

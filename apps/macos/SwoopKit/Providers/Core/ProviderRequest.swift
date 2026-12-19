@@ -82,12 +82,47 @@ struct PreviousExchange: Hashable, Sendable {
     let response: String
 }
 
+/// The goal a mid-task correction replaces, and what was verified while
+/// working on it. Scoped to one session, window, selection and consent grant,
+/// and to the one corrected task (including Resume). Built locally from the
+/// person's own earlier instructions and Accessibility-verified step
+/// summaries only: never a model response, an element ID or anything read
+/// from a window image. The model treats it as untrusted context: it cannot
+/// authorize an action or supply insertion text (only `instruction` can).
+struct CorrectedGoal: Hashable, Sendable {
+    /// Earlier instructions of this task, oldest first: the original goal,
+    /// then any earlier corrections. Never empty.
+    let earlierGoals: [String]
+    /// Local summaries of steps verified toward those goals, such as
+    /// `focus searchField "Search": verified`.
+    let verifiedProgress: [String]
+    /// An earlier step was dispatched but never verified: it may or may not
+    /// have taken effect.
+    let lastStepUncertain: Bool
+
+    /// Keeps the original goal and the most recent corrections within
+    /// ``ProviderRequestLimits/correctedGoalCount``.
+    static func goals(_ earlier: [String], adding goal: String) -> [String] {
+        let all = earlier + [goal]
+        let limit = ProviderRequestLimits.correctedGoalCount
+        guard all.count > limit, let original = all.first else { return all }
+        return [original] + all.suffix(limit - 1)
+    }
+
+    /// The most recent verified steps within ``ProviderRequestLimits/priorOutcomeCount``.
+    static func progress(_ earlier: [String], adding outcomes: [String]) -> [String] {
+        Array((earlier + outcomes).suffix(ProviderRequestLimits.priorOutcomeCount))
+    }
+}
+
 /// Everything a remote request may contain. Built by the session from the
 /// final user instruction and approved semantic facts. The coordinator adds
 /// the generation, request ID and deadline.
 public struct ProviderRequestDraft: Hashable, Sendable {
     public var instruction: String
     var previousExchange: PreviousExchange?
+    /// Set only for a request that corrects the goal in progress.
+    var correction: CorrectedGoal?
     var mode: CommandMode?
     var partialElements = false
     public var elements: [ProposalElement]
@@ -121,6 +156,8 @@ public enum ProviderRequestLimits {
     public static let userTextBytes = 4_096
     public static let priorOutcomeCount = 8
     public static let priorOutcomeCharacters = 200
+    /// Earlier goals a correction carries: the original and the most recent corrections.
+    public static let correctedGoalCount = 3
     public static let imageBytes = 4 * 1_024 * 1_024
     public static let imageDimension = 4_096
     /// Upper bound of a streamed response, including events that are ignored.
@@ -162,6 +199,17 @@ extension ProviderRequestDraft {
                   exchange.response.utf8.count <= 500,
                   !Self.hasControlCharacters(exchange.request),
                   !Self.hasControlCharacters(exchange.response) else { throw .invalidRequest(.instruction) }
+        }
+        if let correction {
+            guard (1...ProviderRequestLimits.correctedGoalCount).contains(correction.earlierGoals.count),
+                  correction.earlierGoals.allSatisfy({ goal in
+                      !goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                          && goal.utf8.count <= ProviderRequestLimits.instructionBytes && !Self.hasControlCharacters(goal)
+                  }) else { throw .invalidRequest(.instruction) }
+            guard correction.verifiedProgress.count <= ProviderRequestLimits.priorOutcomeCount,
+                  correction.verifiedProgress.allSatisfy({
+                      $0.count <= ProviderRequestLimits.priorOutcomeCharacters && !Self.hasControlCharacters($0)
+                  }) else { throw .invalidRequest(.priorOutcomes) }
         }
         guard elements.count <= ProviderRequestLimits.elementCount else { throw .invalidRequest(.elements) }
         var elementIDs = Set<String>()

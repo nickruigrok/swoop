@@ -114,6 +114,65 @@ struct SessionModeView: View {
     }
 }
 
+// MARK: Correction
+
+/// The explicit way to steer a model goal mid-task. Correct stops the goal at
+/// once; the next typed or spoken request is then its correction. Shown only
+/// while a model goal can be corrected, is being corrected, or was corrected.
+struct CorrectionView: View {
+    @ObservedObject var controller: SessionController
+    @ObservedObject var command: CommandSession
+
+    var body: some View {
+        if let correction = command.correction {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline) {
+                    Label("Correcting: \(correction.goal)", systemImage: "arrow.uturn.backward")
+                        .font(.caption.bold())
+                        .lineLimit(2)
+                    Spacer()
+                    Button("Cancel Correction") { controller.cancelCorrection() }
+                        .controlSize(.small)
+                        .accessibilityHint("Keeps the stopped goal as it is. Nothing more is done")
+                }
+                Text(Self.armedDetail(correction))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .contain)
+        } else if controller.canCorrect {
+            Button("Correct…") { controller.beginCorrection() }
+                .controlSize(.small)
+                .help("Stops this goal now. Then type or say what to do instead.")
+                .accessibilityHint("Stops the goal now. Your next typed or spoken request corrects it")
+        } else if let corrected = command.correctedGoal {
+            Text("Corrected from: \(corrected.goal)")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        }
+    }
+
+    static func armedDetail(_ correction: CommandCorrection) -> String {
+        var parts = ["Stopped. Type or say what to do instead; nothing more happens until you send it."]
+        // Exactly what is carried: the goal, the earlier goals kept within the
+        // limit and the verified steps actually sent.
+        let goals = correction.earlierGoals == 1 ? "1 earlier goal" : "\(correction.earlierGoals) earlier goals"
+        let steps = correction.verifiedSteps == 1 ? "1 verified step" : "\(correction.verifiedSteps) verified steps"
+        switch (correction.earlierGoals, correction.verifiedSteps) {
+        case (0, 0): parts.append("The goal goes with your correction as context.")
+        case (0, _): parts.append("The goal and its \(steps) go with your correction as context.")
+        case (_, 0): parts.append("The goal and \(goals) go with your correction as context.")
+        default: parts.append("The goal, \(goals) and \(steps) go with your correction as context.")
+        }
+        if correction.lastStepUncertain {
+            parts.append("The last action may have taken effect; the model is told not to assume either way.")
+        }
+        return parts.joined(separator: " ")
+    }
+}
+
 // MARK: Status
 
 /// What Swoop decided, in words: the engine's message, the highlighted target
@@ -714,6 +773,11 @@ struct RemoteSessionView: View {
                 .font(.caption)
                 .disabled(!controller.canChangeGoalImages)
                 .accessibilityHint("Each image is captured fresh for its step and shown for your approval before it is sent.")
+                if let restriction = controller.goalImageRestriction {
+                    Text(restriction)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
                 if controller.visualCapture != .available {
                     ScreenRecordingGuidance(permissions: permissions, refresh: refresh)
                 }

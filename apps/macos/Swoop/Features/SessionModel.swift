@@ -253,8 +253,17 @@ final class SessionModel: ObservableObject {
         let text = draft
         voiceNotice = nil
         let controller = controller
-        Task { await controller.submit(text) }
+        // Bound on Send, before the task runs: a draft typed for a correction
+        // that is gone stays unsent, and a scope change before the task starts cancels it.
+        guard let scope = controller.bindDraft(text) else { return }
+        Task { await controller.submit(text, scope: scope) }
         draft = ""
+    }
+
+    /// The user edited the typed request.
+    func draftEdited(_ text: String) {
+        draft = text
+        controller.draftEdited(text)
     }
 
     /// Escape or Cancel while listening or finishing. The spoken request is

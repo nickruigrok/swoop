@@ -28,7 +28,7 @@ struct CommandRemotePayload: Sendable {
     init(request: String, candidates: [UInt64], elements: [UInt64: AccessibilityElement], image: ApprovedImage?,
          priorOutcomes: [String] = [], allowsUnquotedText: Bool = false,
          mode: CommandMode? = nil, focus: AccessibilityFocus = .unknown, partialElements: Bool = false,
-         previousExchange: PreviousExchange? = nil) {
+         previousExchange: PreviousExchange? = nil, correction: CorrectedGoal? = nil) {
         var described: [ProposalElement] = []
         var references: [String: UInt32] = [:]
         for (index, id) in candidates.prefix(ProviderRequestLimits.elementCount).enumerated() {
@@ -75,6 +75,7 @@ struct CommandRemotePayload: Sendable {
         draft.mode = mode
         draft.partialElements = partialElements
         draft.previousExchange = previousExchange
+        draft.correction = correction
         self.draft = draft
     }
 

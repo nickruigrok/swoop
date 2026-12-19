@@ -175,6 +175,12 @@ struct Active {
 }
 
 impl Active {
+    /// Listening keeps an interrupted task for a correction (see
+    /// [`CommandSession::begin_listening_keeping_task`]).
+    fn keeps_task(&self) -> bool {
+        self.state == State::Listening && self.task.is_some() && self.interruption.is_some()
+    }
+
     /// Discards the task and any interruption. Returns whether the discarded
     /// work may have had an effect nobody verified: a `Perform` whose report
     /// is outstanding, or a submitted primitive not yet verified.
@@ -691,7 +697,11 @@ impl CommandSession {
             action: None,
             direction: None,
             cleanup: 0,
-            flags: 0,
+            flags: if active.is_some_and(Active::keeps_task) {
+                flags::RESUMABLE
+            } else {
+                0
+            },
             candidate_count: 0,
             text_length: 0,
             capability: None,
@@ -763,14 +773,24 @@ impl CommandSession {
         d
     }
 
+    /// Ends the draft. A task kept for it is Interrupted again, exactly as
+    /// resumable as before listening began.
     fn stop_listening(&mut self, now: u64, reason: Reason) -> Decision {
         match self.active.as_mut() {
             Some(active) if active.state == State::Listening => {
-                active.state = State::Ready;
+                let kept = active.keeps_task().then_some(active.interruption).flatten();
+                active.state = if kept.is_some() {
+                    State::Interrupted
+                } else {
+                    State::Ready
+                };
                 active.voice = None;
                 active.idle_since = now;
                 let mut d = self.decision(Effect::None, reason);
                 d.cleanup = cleanup::CANCEL_AUDIO;
+                if let Some(interruption) = kept {
+                    d.flags |= interruption.flags();
+                }
                 d
             }
             _ => self.decision(Effect::None, Reason::None),
@@ -1298,13 +1318,23 @@ impl CommandSession {
             .is_some_and(|a| a.interruption.is_some());
         let mut d = if interrupted {
             let mut uncertain = false;
+            // A task kept while listening ends; the draft goes on.
+            let mut listening = false;
             if let Some(active) = self.active.as_mut() {
                 uncertain = active.drop_work();
-                active.state = State::Ready;
-                active.idle_since = now;
+                listening = active.state == State::Listening;
+                if !listening {
+                    active.state = State::Ready;
+                    active.idle_since = now;
+                }
             }
             self.candidates.clear();
-            let mut d = self.decision(Effect::Explain, reason);
+            let effect = if listening {
+                Effect::None
+            } else {
+                Effect::Explain
+            };
+            let mut d = self.decision(effect, reason);
             d.cleanup = cleanup::TASK;
             if uncertain {
                 d.flags |= flags::UNCERTAIN_EFFECT;
@@ -1342,6 +1372,11 @@ fn after_expiry(expired: Option<Decision>, d: Decision) -> Decision {
     let mut d = d;
     d.cleanup |= e.cleanup;
     d.flags |= e.flags & flags::UNCERTAIN_EFFECT;
+    // Voice expiry can restore a paused task. Report Resume only if the
+    // settings change left that interruption in place.
+    if d.state == State::Interrupted {
+        d.flags |= e.flags & flags::RESUMABLE;
+    }
     d
 }
 

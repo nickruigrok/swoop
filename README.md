@@ -65,6 +65,10 @@ Open Settings to configure an eligible ChatGPT plan or a separately billed OpenA
 
 With a verified model available, Swoop defaults to interpreting typed and spoken goals with that model. It asks for consent before sending a request. Text review starts on. Each image requires separate approval. Choose **Keep Local** to use the limited offline command set. If a model rejects native structured output, test **JSON by instructions**. Both formats use the same local validation.
 
+Choose **Correct…** to change a model goal while it runs, waits for approval or is interrupted. Swoop stops hands-free listening and declines any pending approval. An action already sent to the app may still take effect. Type your correction or use **Hold to Talk**. Choose **Cancel Correction** to discard it. Turning window images off, withdrawing remote help, or changing the model, mode or window also discards it, including speech still being recorded or finalized. Nothing is sent for it.
+
+The model receives the original goal, up to two recent corrections, up to eight verified step summaries and a flag indicating whether an action may have taken effect. This context cannot authorize an action or supply text to insert. Earlier images are never resent. The same consent, text review and image approval rules apply.
+
 ### Try the observation demo
 
 1. Run `make run-fixture` and `make run`.

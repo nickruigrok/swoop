@@ -119,6 +119,13 @@ public final class CommandEngine {
         try decide { swoop_commands_begin_listening(handle, now, $0) }
     }
 
+    /// Listening for speech that may replace a resumable interrupted task (a
+    /// correction of it): the task is kept until the transcript starts a new
+    /// one, and every other end of the draft returns to it (ABI v11).
+    public func beginListeningKeepingTask(now: UInt64) throws(CommandEngineError) -> CommandDecision {
+        try decide { swoop_commands_begin_listening_keeping_task(handle, now, $0) }
+    }
+
     /// The talk trigger went up: the draft gets a short finalization window (ABI v2).
     public func releaseListening(now: UInt64) throws(CommandEngineError) -> CommandDecision {
         try decide { swoop_commands_release_listening(handle, now, $0) }
