@@ -317,6 +317,13 @@ final class SessionModel: ObservableObject {
         conversation.stop(.typed)
     }
 
+    /// The Show Swoop shortcut fired, before Swoop activates (see
+    /// ``SessionController/showSwoopPressed(_:)``).
+    func showSwoopPressed(_ origin: ShowSwoopOrigin) {
+        guard !isEnded else { return }
+        controller.showSwoopPressed(origin)
+    }
+
     /// One outcome per press, delivered only while this session owns voice.
     func receive(_ outcome: VoiceOutcome) {
         guard !isEnded else { return }

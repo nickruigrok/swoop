@@ -1,3 +1,4 @@
+import Darwin
 import SwoopKit
 
 /// What the optional Show Swoop shortcut brings forward.
@@ -11,6 +12,22 @@ enum ShowSwoopRoute: Equatable {
 
     init(pickerVisible: Bool, sessionOpen: Bool) {
         self = pickerVisible ? .picker : sessionOpen ? .session : .chooseWindow
+    }
+}
+
+/// Where the Show Swoop shortcut was pressed, read when it fires, before
+/// Swoop activates. The window server delivers the shortcut to Swoop, so
+/// input observation exempts it as if it were typed in the panel.
+enum ShowSwoopOrigin: Equatable {
+    /// One of Swoop's own windows was active: exempt, like any key in the panel.
+    case swoop
+    /// Another app was active: an ordinary key press there, for takeover and hands-free.
+    case otherApplication
+
+    /// Exempt only while Swoop is both active and frontmost. Anything else,
+    /// including an unknown frontmost app, counts as another app's key press.
+    init(swoopIsActive: Bool, frontmostProcess: pid_t?, ownProcess: pid_t) {
+        self = swoopIsActive && frontmostProcess == ownProcess ? .swoop : .otherApplication
     }
 }
 

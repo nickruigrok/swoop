@@ -1,3 +1,4 @@
+import Darwin
 import Testing
 @testable import SwoopKit
 
@@ -14,6 +15,20 @@ struct ShowSwoopRouteTests {
     ])
     func route(pickerVisible: Bool, sessionOpen: Bool, expected: ShowSwoopRoute) {
         #expect(ShowSwoopRoute(pickerVisible: pickerVisible, sessionOpen: sessionOpen) == expected)
+    }
+
+    /// Read when the shortcut fires, before Swoop activates: only Swoop
+    /// itself, active and frontmost, is its own panel's input.
+    @Test(arguments: [
+        (true, pid_t?(42), ShowSwoopOrigin.swoop),
+        (false, pid_t?(42), .otherApplication),
+        (false, pid_t?(7), .otherApplication),
+        (true, pid_t?(7), .otherApplication),
+        (true, nil, .otherApplication),
+        (false, nil, .otherApplication),
+    ])
+    func origin(swoopIsActive: Bool, frontmost: pid_t?, expected: ShowSwoopOrigin) {
+        #expect(ShowSwoopOrigin(swoopIsActive: swoopIsActive, frontmostProcess: frontmost, ownProcess: 42) == expected)
     }
 
     @MainActor

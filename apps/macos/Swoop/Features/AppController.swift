@@ -75,6 +75,12 @@ final class AppController {
 
     /// The Show Swoop shortcut: brings forward what is open, or starts choosing a window.
     private func showSwoop() {
+        // Before anything below activates Swoop: the window server delivers
+        // the shortcut to Swoop, where input observation exempts it as panel
+        // input, so pressed in another app the session hears of it here.
+        session?.showSwoopPressed(ShowSwoopOrigin(
+            swoopIsActive: NSApp.isActive, frontmostProcess: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            ownProcess: ProcessInfo.processInfo.processIdentifier))
         switch ShowSwoopRoute(pickerVisible: pickerPanel?.isVisible == true, sessionOpen: session != nil && sessionPanel != nil) {
         case .picker: if let pickerPanel { present(pickerPanel) }
         case .session: if let sessionPanel { present(sessionPanel) }

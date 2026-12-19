@@ -883,3 +883,253 @@ struct SessionConsentTimingTests {
 private final class ChangeCounter: @unchecked Sendable {
     var count = 0
 }
+
+/// F13: a Show Swoop shortcut with no modifier, so no modifier press reaches
+/// the event tap as another app's input first.
+private let f13 = Int64(TalkShortcut.Key.f13)
+
+@MainActor
+@Suite("Session controller: Show Swoop pressed in another app")
+struct SessionShowSwoopTakeoverTests {
+    /// The window server delivers the global shortcut to Swoop, so the event
+    /// tap classifies it as panel input and exempts it.
+    private func tapSeesF13DeliveredToSwoop(_ h: SessionHarness) {
+        h.input.key(.keyDown, keyCode: f13, to: SessionHarness.ownPID)
+    }
+
+    /// Counts the engine's interruptions.
+    private func countInterruptions(_ h: SessionHarness) -> () -> Int {
+        countDecisions(h) { $0.effect == .interrupted }
+    }
+
+    /// Counts the engine's decisions matching `matches`.
+    private func countDecisions(_ h: SessionHarness, _ matches: @escaping (CommandDecision) -> Bool) -> () -> Int {
+        final class Count { var value = 0 }
+        let count = Count()
+        let observe = h.command.onDecision
+        h.command.onDecision = { decision in
+            observe?(decision)
+            if matches(decision) { count.value += 1 }
+        }
+        return { count.value }
+    }
+
+    @Test("F13 from another app that the event tap exempted stops acting work at once, before Swoop shows; Resume still runs")
+    func stopsActingWorkWithoutTheTap() async {
+        let h = SessionHarness()
+        #expect(await h.start())
+        await h.act()
+        let interruptions = countInterruptions(h)
+        h.command.submit("focus search")
+        #expect(h.gate.state.phase == .acting)
+        tapSeesF13DeliveredToSwoop(h)
+        #expect(h.gate.state.cancellation == nil, "the tap exempts it as panel input")
+        let typing = h.gate.state.typingRevision
+        let generation = h.gate.state.generation
+        h.controller.showSwoopPressed(.otherApplication)
+        // Synchronously, before the shortcut's callback presents anything.
+        #expect(h.gate.refusal(forGeneration: generation) == .cancelled)
+        #expect(h.gate.state.typingRevision == typing &+ 1, "counted as one key press, never which key")
+        #expect(h.command.status.state == .interrupted)
+        await h.settle()
+        #expect(h.accessibility.performed.isEmpty)
+        #expect(interruptions() == 1)
+        #expect(h.controller.canResume, "an ordinary takeover: Resume is offered")
+        await h.controller.resume()
+        await h.settle()
+        #expect(h.accessibility.performed == [.focus])
+    }
+
+    @Test("When the event tap also took the press over, the callback cancels and interrupts nothing again",
+          arguments: [true, false])
+    func noDuplicateCancellation(tapFirst: Bool) async {
+        let h = SessionHarness()
+        #expect(await h.start())
+        await h.act()
+        let interruptions = countInterruptions(h)
+        h.command.submit("focus search")
+        #expect(h.gate.state.phase == .acting)
+        let generation = h.gate.state.generation
+        if tapFirst {
+            // The tap attributed the press to the frontmost app and cancelled first.
+            h.input.key(.keyDown, keyCode: f13, to: 999)
+            let inhibition = h.gate.state.inhibition
+            #expect(inhibition != nil)
+            h.controller.showSwoopPressed(.otherApplication)
+            // The tap's recorded takeover is reconciled now, not cancelled
+            // again; its late signals find nothing left to interrupt.
+            #expect(interruptions() == 1)
+            #expect(h.command.status.state == .interrupted)
+        } else {
+            h.controller.showSwoopPressed(.otherApplication)
+            #expect(interruptions() == 1)
+            // A late tap observation of the same press finds nothing left to cancel.
+            h.input.key(.keyDown, keyCode: f13, to: 999)
+        }
+        #expect(h.gate.refusal(forGeneration: generation) == .cancelled)
+        await h.settle()
+        #expect(interruptions() == 1, "interrupted once")
+        #expect(h.command.status.state == .interrupted)
+        #expect(h.controller.canResume)
+        #expect(h.accessibility.performed.isEmpty)
+        // Resumed work is a newer generation: no late signal of the press touches it.
+        await h.controller.resume()
+        await h.settle()
+        #expect(h.accessibility.performed == [.focus])
+        #expect(interruptions() == 1)
+    }
+
+    @Test("When the event tap took over first and typing pushed its signals out, the callback still withdraws an approval or a queued request at once",
+          arguments: ["approval", "queued"])
+    func reconcilesTakeoverWhoseSignalsOverflowed(_ path: String) async throws {
+        let sequencer = CommandSequencer()
+        let h = SessionHarness(sequencer: sequencer)
+        h.accessibility.focus = .element(FakeWindowAccessibility.search)
+        #expect(await h.start())
+        await h.act()
+        let interruptions = countInterruptions(h)
+        let rejections = countDecisions(h) { $0.reason == .approvalRejected }
+        let report = DeferredFocus()
+        if path == "approval" {
+            await h.submit("type hello")
+            _ = try #require(h.command.approval)
+        } else {
+            let dispatch = sequencer.beginDispatch()
+            sequencer.track(dispatch, Task {
+                _ = await report.wait()
+                sequencer.endDispatch(dispatch)
+            })
+            #expect(await report.waitForPending(1))
+            await h.controller.submit("scroll down")
+            #expect(h.command.hasQueuedAction)
+        }
+        #expect(h.gate.state.phase == .awaitingApproval)
+        // Stay on the main actor: the tap cancels first, then 70 typing
+        // notices push its `.cancelled` and input out of the 64-entry stream.
+        h.input.key(.keyDown, keyCode: f13, to: 999)
+        #expect(h.gate.state.cancellation == .userInput)
+        for _ in 0..<70 { h.input.key(.keyDown, keyCode: f13, to: 999) }
+        h.controller.showSwoopPressed(.otherApplication)
+        // Synchronously, before the shortcut's callback presents anything.
+        #expect(h.command.approval == nil, "\(path)")
+        #expect(!h.command.hasQueuedAction, "\(path)")
+        if path == "approval" {
+            // Withdrawn as Escape would, the same as when the tap's signals arrive.
+            #expect(h.command.status.reason == .approvalRejected)
+            #expect(rejections() == 1)
+        }
+        if path == "queued" { report.resolveNext(true) }
+        await h.settle()
+        #expect(rejections() == (path == "approval" ? 1 : 0), "withdrawn once: \(path)")
+        #expect(interruptions() == 0, "\(path)")
+        #expect(h.command.approval == nil, "\(path)")
+        #expect(h.accessibility.performed.isEmpty, "\(path)")
+        #expect(h.accessibility.value.isEmpty, "\(path)")
+        // Newer work is untouched by the reconciled takeover.
+        await h.submit("focus search")
+        #expect(h.accessibility.performed == [.focus], "\(path)")
+        #expect(h.command.status.reason == .verified, "\(path)")
+        #expect(interruptions() == 0, "\(path)")
+    }
+
+    @Test("Show Swoop pressed in Swoop's own window is exempt like any key in the panel")
+    func ownWindowIsExempt() async {
+        let h = SessionHarness()
+        #expect(await h.start())
+        await h.act()
+        h.accessibility.frontmost = SessionHarness.targetPID
+        let typing = h.gate.state.typingRevision
+        let takeovers = h.gate.state.takeoverRevision
+        h.command.submit("focus search")
+        tapSeesF13DeliveredToSwoop(h)
+        h.controller.showSwoopPressed(.swoop)
+        #expect(h.gate.state.cancellation == nil)
+        #expect(h.gate.state.typingRevision == typing)
+        #expect(h.gate.state.takeoverRevision == takeovers)
+        await h.settle()
+        #expect(h.accessibility.performed == [.focus])
+        #expect(h.command.status.reason == .verified)
+    }
+
+    @Test("Show Swoop pressed in another app during a focus hand-back drops a typed request, Resume or spoken request",
+          arguments: ["typed", "resume", "spoken"])
+    func dropsHandBack(_ path: String) async throws {
+        let h = SessionHarness()
+        #expect(await h.start())
+        await h.act()
+        if path == "resume" {
+            let input = h.input
+            h.accessibility.beforePerform = { input.physical(.pointerMove, to: SessionHarness.targetPID) }
+            await h.submit("focus search")
+            #expect(await eventuallyTrue { h.command.status.state == .interrupted })
+            try #require(h.controller.canResume)
+            h.accessibility.beforePerform = nil
+        }
+        if path == "spoken" {
+            h.controller.voicePhaseChanged(from: .idle, to: .listening(.shortcut))
+            h.controller.voicePhaseChanged(from: .listening(.shortcut), to: .finalizing(.shortcut))
+            await h.settle()
+        }
+        let focus = DeferredFocus()
+        h.deferredFocus = focus
+        let task = Task {
+            switch path {
+            case "resume": await h.controller.resume()
+            case "spoken": await h.controller.receive(transcript("focus search"), press: h.controller.voicePress)
+            default: await h.controller.submit("focus search")
+            }
+        }
+        #expect(await focus.waitForPending(1))
+        tapSeesF13DeliveredToSwoop(h)
+        #expect(h.gate.state.handBack?.takenOver == false, "the tap exempts it")
+        h.controller.showSwoopPressed(.otherApplication)
+        #expect(h.gate.state.handBack?.takenOver == true)
+        focus.resolveNext(true)
+        await task.value
+        await h.settle()
+        #expect(h.accessibility.performed.isEmpty, "\(path)")
+        #expect(h.controller.notice?.contains("You used the mouse or keyboard") == true, "\(path)")
+        #expect(h.command.status.state != .listening)
+        #expect(h.gate.state.handBack == nil)
+        if path == "resume" {
+            #expect(h.command.status.state == .interrupted)
+            #expect(h.controller.canResume, "the interruption can still be resumed")
+        }
+    }
+
+    @Test("Show Swoop pressed in another app drops a request waiting for an outstanding dispatch")
+    func dropsQueuedRequest() async {
+        let sequencer = CommandSequencer()
+        let h = SessionHarness(sequencer: sequencer)
+        #expect(await h.start())
+        await h.act()
+        let report = DeferredFocus()
+        let dispatch = sequencer.beginDispatch()
+        sequencer.track(dispatch, Task {
+            _ = await report.wait()
+            sequencer.endDispatch(dispatch)
+        })
+        #expect(await report.waitForPending(1))
+        await h.controller.submit("scroll down")
+        #expect(h.command.hasQueuedAction)
+        tapSeesF13DeliveredToSwoop(h)
+        #expect(h.command.hasQueuedAction, "the tap exempts it")
+        h.controller.showSwoopPressed(.otherApplication)
+        #expect(!h.command.hasQueuedAction, "dropped at once")
+        report.resolveNext(true)
+        await h.settle()
+        #expect(h.accessibility.performed.isEmpty)
+    }
+
+    @Test("Show Swoop pressed elsewhere with nothing running leaves the session ready; Act runs afterwards")
+    func idleChangesNothing() async {
+        let h = SessionHarness()
+        #expect(await h.start())
+        await h.act()
+        h.controller.showSwoopPressed(.otherApplication)
+        await h.settle()
+        #expect(h.command.status.state == .ready)
+        await h.submit("focus search")
+        #expect(h.accessibility.performed == [.focus])
+    }
+}
