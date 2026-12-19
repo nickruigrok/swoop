@@ -49,9 +49,10 @@ public protocol VisualFrameSource: Sendable {
     /// Must call `beforeScreenshot` after every suspension that precedes the
     /// screenshot (window enumeration included) and immediately before
     /// starting it, with no suspension in between, and must not start the
-    /// screenshot if it throws.
+    /// screenshot if it throws. A source may hold it until `capture` returns
+    /// (a stream checks it again immediately before its native start).
     func capture(_ identity: VisualWindowIdentity, maxLongEdge: UInt32, tolerance: CGFloat,
-                 beforeScreenshot: VisualPreScreenshotCheck) async throws(VisualGuidanceFailure) -> CapturedWindowImage
+                 beforeScreenshot: @escaping VisualPreScreenshotCheck) async throws(VisualGuidanceFailure) -> CapturedWindowImage
 }
 
 /// Reads frame status and content geometry from a screenshot's attachments.
@@ -137,7 +138,7 @@ public struct ScreenCaptureKitVisualSource: VisualFrameSource {
     public func hasScreenCapturePermission() -> Bool { CGPreflightScreenCaptureAccess() }
 
     public func capture(_ identity: VisualWindowIdentity, maxLongEdge: UInt32, tolerance: CGFloat,
-                        beforeScreenshot: VisualPreScreenshotCheck) async throws(VisualGuidanceFailure) -> CapturedWindowImage {
+                        beforeScreenshot: @escaping VisualPreScreenshotCheck) async throws(VisualGuidanceFailure) -> CapturedWindowImage {
         try beforeScreenshot()
         let content: SCShareableContent
         do {
@@ -158,12 +159,11 @@ public struct ScreenCaptureKitVisualSource: VisualFrameSource {
         } catch {
             throw .invalidFrame
         }
-        // Same cursor, audio, shadow and pixel format rules as the stream.
+        // Same cursor, audio, shadow, pixel format and color space rules as the stream.
         let configuration = WindowCaptureService.configuration(windowSize: window.frame.size, scale: scale)
         configuration.width = Int(size.width)
         configuration.height = Int(size.height)
         configuration.scalesToFit = max(window.frame.width, window.frame.height) * scale > CGFloat(maxLongEdge)
-        configuration.colorSpaceName = CGColorSpace.sRGB
 
         // Enumeration suspended: the session, Secure Event Input and the
         // permission may have changed. Nothing suspends between this check

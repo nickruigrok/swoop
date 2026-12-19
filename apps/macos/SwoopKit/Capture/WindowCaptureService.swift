@@ -41,8 +41,8 @@ public final class WindowCaptureService: NSObject, CaptureStreamControlling, SCS
     }
 
     /// Stream configuration for a window: at most 1600 px on the long edge,
-    /// never upscaled, 15 FPS, queue depth 3, no cursor, no audio and no
-    /// window shadow (so the content fills the configured output).
+    /// never upscaled, 15 FPS, queue depth 3, no cursor, no audio, sRGB and
+    /// no window shadow (so the content fills the configured output).
     public static func configuration(windowSize: CGSize, scale: CGFloat) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         let size = (try? CoreEngine.recommendedCaptureSize(windowSize: windowSize, scale: scale, maxLongEdge: maximumLongEdge)) ?? (width: 1, height: 1)
@@ -54,6 +54,8 @@ public final class WindowCaptureService: NSObject, CaptureStreamControlling, SCS
         configuration.showsCursor = false
         configuration.capturesAudio = false
         configuration.pixelFormat = kCVPixelFormatType_32BGRA
+        // Frames may be prepared as window images, which are tagged sRGB.
+        configuration.colorSpaceName = CGColorSpace.sRGB
         // Scale only to shrink an oversized window. At native size the system
         // must not stretch content into the output (for example while a
         // shrinking window waits for its reconfiguration).
@@ -112,6 +114,7 @@ public final class WindowCaptureService: NSObject, CaptureStreamControlling, SCS
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        let receivedAt = mach_absolute_time()
         guard type == .screen, sampleBuffer.isValid,
               let attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let attachments = attachmentsArray.first
@@ -131,7 +134,9 @@ public final class WindowCaptureService: NSObject, CaptureStreamControlling, SCS
         let accepted: (sequence: UInt64, time: UInt64, generation: UInt64)? = streams.ifCurrent(stream) {
             sequence += 1
             if status == .complete, width > 0, height > 0, let imageBuffer {
-                frames.replacePending(sequence: sequence, buffer: imageBuffer)
+                let presented = Self.trustedPresentationTime(sampleBuffer.presentationTimeStamp, displayTime: metadata.displayTime,
+                                                             receivedAt: receivedAt)
+                frames.replacePending(sequence: sequence, buffer: imageBuffer, presentationTime: presented)
             }
             return (sequence, timeline.next(candidateTime), outputGeneration ?? 0)
         }
@@ -146,6 +151,25 @@ public final class WindowCaptureService: NSObject, CaptureStreamControlling, SCS
             dirtyRects: metadata.dirtyRects,
             outputGeneration: accepted.generation
         ))
+    }
+
+    /// Longest disagreement between a sample's presentation time and its
+    /// display time that still counts as one host timebase.
+    static let presentationTolerance: UInt64 = 1_000_000_000
+
+    /// A sample's presentation time in `mach_absolute_time` units, or nil
+    /// unless it is a numeric host-clock time no later than the callback that
+    /// delivered it and, when ScreenCaptureKit reported a display time, within
+    /// ``presentationTolerance`` of it. Callback timing alone never stands in.
+    static func trustedPresentationTime(_ time: CMTime, displayTime: UInt64?, receivedAt: UInt64) -> UInt64? {
+        guard time.isNumeric, time.value > 0, time.timescale > 0 else { return nil }
+        let host = CMClockConvertHostTimeToSystemUnits(time)
+        guard host > 0, host <= receivedAt else { return nil }
+        if let displayTime {
+            let tolerance = SessionClock.machUnits(nanoseconds: presentationTolerance)
+            guard (host > displayTime ? host - displayTime : displayTime - host) <= tolerance else { return nil }
+        }
+        return host
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: any Error) {

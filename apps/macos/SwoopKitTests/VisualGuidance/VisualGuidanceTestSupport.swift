@@ -180,7 +180,7 @@ final class ScriptedVisualSource: VisualFrameSource, @unchecked Sendable {
     func hasScreenCapturePermission() -> Bool { state.withLockUnchecked { $0.permission } }
 
     func capture(_ identity: VisualWindowIdentity, maxLongEdge: UInt32, tolerance: CGFloat,
-                 beforeScreenshot: VisualPreScreenshotCheck) async throws(VisualGuidanceFailure) -> CapturedWindowImage {
+                 beforeScreenshot: @escaping VisualPreScreenshotCheck) async throws(VisualGuidanceFailure) -> CapturedWindowImage {
         state.withLockUnchecked {
             $0.captureCalls += 1
             $0.requestedFrames.append(identity.frame)

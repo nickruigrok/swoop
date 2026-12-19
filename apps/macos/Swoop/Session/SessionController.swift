@@ -39,6 +39,9 @@ final class SessionController: ObservableObject {
         var imageSource: (any CommandImageSource)?
         /// The image source's ledger: why an image was withheld, for the panel.
         var imageLedger: PayloadImageLedger?
+        /// The image source's window stream, armed only while continuous
+        /// capture is on (``continuousCapture``) on top of window images.
+        var goalImageStream: StreamedVisualFrameSource?
         var clock: any CommandClock = SystemCommandClock()
         var configuration: CommandEngine.Configuration = {
             var configuration = CommandEngine.Configuration()
@@ -65,6 +68,13 @@ final class SessionController: ObservableObject {
         /// while the session is active. Nil disables polling (tests call
         /// ``refreshTarget()`` instead). Nothing is polled once the session ends.
         var pollInterval: Duration? = .milliseconds(250)
+        /// How often Secure Event Input, exclusions and the newest
+        /// Accessibility evidence are re-checked while continuous capture is
+        /// on (see ``checkContinuousCapturePrivacy()``). On its own task and
+        /// `clock`, never behind a window lookup or geometry update, and only
+        /// while continuous capture is on. A target, not a guarantee: a busy
+        /// main actor or a suspended Mac delays a check. Nil disables it.
+        var privacyCheckInterval: Duration? = .milliseconds(250)
         /// Exclusions, secure input and secure fields. When set, every remote path, field read and typing
         /// step goes through it; an excluded or unidentified target stays
         /// local. Production always sets it.
@@ -111,7 +121,9 @@ final class SessionController: ObservableObject {
 
     @Published private(set) var act: ActAvailability = .missing(.semanticAccess, .permissionRequired)
     @Published private(set) var consentPrompt: ConsentPrompt?
-    @Published private(set) var modelFirst = false
+    @Published private(set) var modelFirst = false {
+        didSet { syncGoalImageStream() }
+    }
     private var interpretationChosen = false
     @Published private var grantingConsent = false
 
@@ -150,6 +162,17 @@ final class SessionController: ObservableObject {
     @Published private(set) var imageWithheld: PayloadImageLedger.Withheld?
     /// The window images opt-in is being changed (see ``setGoalImages(_:)``).
     @Published private(set) var changingGoalImages = false
+    /// The separate opt-in to keep one stream of this window running between
+    /// goal steps (see ``setContinuousCapture(_:)``). Off by default: every
+    /// step then takes one screenshot.
+    @Published private(set) var continuousCapture = false {
+        didSet { syncPrivacyWatch() }
+    }
+    /// The window's stream is capturing now: while a step uses it and during
+    /// its idle time afterwards. Drives the panel's indicator.
+    @Published private(set) var continuousCaptureActive = false
+    /// The connection and model continuous capture was turned on for.
+    private var continuousCaptureScope: ContinuousCaptureScope?
     /// The engine's highlight while the overlay can place it: the window is
     /// on screen and the scope holds its current frame. Once placement is
     /// lost it stays hidden until the engine publishes a highlight again.
@@ -202,7 +225,14 @@ final class SessionController: ObservableObject {
     /// change is still running), bound to its interaction.
     @Published private var pendingConsent: (request: String, interaction: UInt64, purpose: ConsentPrompt.Purpose)?
     private var pollTask: Task<Void, Never>?
+    /// Re-checks privacy while continuous capture is on (``syncPrivacyWatch()``).
+    private var privacyWatch: Task<Void, Never>?
     private var remoteTail: Task<Void, Never>?
+    /// Updates on `remoteTail` (selection, accounts, exclusions,
+    /// invalidations) not yet applied. Continuous capture can't be turned on
+    /// while any is queued: until it runs, `command.remote` still describes
+    /// the pair before it.
+    @Published private var queuedRemoteUpdates = 0
     private var cancellables: Set<AnyCancellable> = []
     private var lastPrompt: UInt64 = 0
     private var shutDown = false
@@ -263,6 +293,17 @@ final class SessionController: ObservableObject {
             Task { @MainActor in self?.privacyRefused(refusal) }
         }
         dependencies.imageLedger?.onWithheld { [weak self] withheld in self?.imageWasWithheld(withheld) }
+        if let stream = dependencies.goalImageStream {
+            // Read the state on the main actor, so a late hop never shows an
+            // old one. Weak: the stream keeps this handler until shutdown.
+            stream.onCaptureActivity { [weak self, weak stream] _ in
+                Task { @MainActor in
+                    guard let self, let stream else { return }
+                    let active = stream.isCapturing
+                    if self.continuousCaptureActive != active { self.continuousCaptureActive = active }
+                }
+            }
+        }
         observe()
     }
 
@@ -322,7 +363,21 @@ final class SessionController: ObservableObject {
         consentPrompt = nil
         cancellables.removeAll()
         command?.shutdown()
+        syncGoalImageStream()
+        if let stream = dependencies.goalImageStream {
+            // The indicator follows the stream until its native stop returned,
+            // then the handler is removed.
+            goalStreamShutdown = Task { [weak self] in
+                await stream.stop()
+                stream.onCaptureActivity(nil)
+                self?.continuousCaptureActive = stream.isCapturing
+            }
+        }
     }
+
+    /// The window stream's stop after ``shutdown()``: done once it stopped
+    /// and its activity handler was removed.
+    private(set) var goalStreamShutdown: Task<Void, Never>?
 
     /// Re-reads trust and Input Monitoring after the user changed them in
     /// System Settings (an explicit Refresh). If access was gained while
@@ -1014,6 +1069,103 @@ final class SessionController: ObservableObject {
             : Self.dropping(hadCorrection, "Window images are off. Model steps send text only.")
     }
 
+    // MARK: Continuous capture
+
+    private struct ContinuousCaptureScope: Equatable {
+        let connection: ProviderConnection?
+        let selection: ModelSelection?
+    }
+
+    /// How long the stream keeps capturing this window after a step, when
+    /// continuous capture is on; nil without a stream.
+    var continuousCaptureIdle: Duration? { dependencies.goalImageStream?.idleGrace }
+
+    /// Continuous capture can be turned on now: window images are on for an
+    /// active session, the current consent offer is for the pair consent was
+    /// recorded for (no connection or model change, cancellation or scope
+    /// change is still being applied or queued), Screen Recording is granted
+    /// and nothing refuses this window. Turning it off is always possible.
+    var canChangeContinuousCapture: Bool {
+        if continuousCapture { return true }
+        guard let command, queuedRemoteUpdates == 0, let offer = command.remote.consentOffer, !command.remote.isChangingSelection,
+              offer.imagesAvailable, offer.connection == command.remote.connection,
+              offer.selection == command.remote.selection else { return false }
+        return dependencies.goalImageStream != nil && goalImagesEnabled && !shutDown && endReason == nil
+            && !changingGoalImages && visualCapture == .available && dependencies.privacy?.remoteRefusal == nil
+    }
+
+    /// The explicit opt-in to continuous capture of this window while window
+    /// images for model goals are on. On, one stream of this window runs
+    /// while a step needs an image and for ``continuousCaptureIdle`` after
+    /// it, so a step can use a frame presented after its own checks instead
+    /// of a new screenshot. Each image is still checked for privacy and shown
+    /// for approval. Off (the default, and on any change of window images,
+    /// connection, model, session, permission or privacy) stops the stream at
+    /// once and releases its buffers.
+    func setContinuousCapture(_ enabled: Bool) {
+        guard enabled != continuousCapture else { return }
+        if enabled {
+            guard let command else { return }
+            readVisualCapture()
+            guard canChangeContinuousCapture else { return }
+            continuousCaptureScope = ContinuousCaptureScope(connection: command.remote.connection, selection: command.remote.selection)
+        } else {
+            continuousCaptureScope = nil
+        }
+        continuousCapture = enabled
+        syncGoalImageStream()
+        if enabled, let idle = continuousCaptureIdle {
+            notice = "Swoop now keeps capturing this window while a step needs an image and for \(Self.seconds(idle)) after it. You still approve every image."
+        } else if !enabled {
+            notice = "Continuous capture is off. Each step takes one screenshot."
+        }
+    }
+
+    /// Ends continuous capture because something it depended on changed.
+    private func resetContinuousCapture(_ message: String? = nil) {
+        guard continuousCapture else { return }
+        continuousCapture = false
+        continuousCaptureScope = nil
+        syncGoalImageStream()
+        if let message { notice = message }
+    }
+
+    nonisolated static func seconds(_ duration: Duration) -> String {
+        let seconds = max(duration.components.seconds, 0)
+        return seconds == 1 ? "1 second" : "\(seconds) seconds"
+    }
+
+    /// The window stream runs only while continuous capture is on and
+    /// ``goalImagesEnabled`` holds for an active session on the connection and
+    /// model it was turned on for. Anything else turns continuous capture off
+    /// and stops the stream at once. `remote` is the value being published
+    /// (`$remote` delivers it before the property changes).
+    ///
+    /// A connection or model change counts from the moment it is reported,
+    /// not when it lands: until then the old pair's consent flags still read
+    /// true, but its offer is already withdrawn. An offer withdrawn only for
+    /// a cancellation or scope change of the same pair (every new step
+    /// cancels the previous one's provider work) keeps continuous capture on;
+    /// an offer that is published must be for the pair it was turned on for.
+    private func syncGoalImageStream(_ remote: CommandRemoteState? = nil) {
+        guard let stream = dependencies.goalImageStream else { return }
+        let remote = remote ?? command?.remote
+        let scope = ContinuousCaptureScope(connection: remote?.connection, selection: remote?.selection)
+        let offerMatches = remote.map { remote in
+            remote.consentOffer.map { ContinuousCaptureScope(connection: $0.connection, selection: $0.selection) == scope } ?? true
+        } ?? false
+        let eligible = !shutDown && endReason == nil && modelFirst
+            && remote?.consentsToText == true && remote?.consentsToImages == true
+            && remote?.isChangingSelection == false && remote?.isAvailable == true && offerMatches
+            && continuousCaptureScope == scope
+            && continuousCaptureRefusal == nil
+        if continuousCapture, !eligible {
+            continuousCapture = false
+            continuousCaptureScope = nil
+        }
+        stream.setArmed(continuousCapture && eligible)
+    }
+
     /// Withdraws remote help for this session. Pending remote work is cancelled.
     func revokeConsent() async {
         guard let command else { return }
@@ -1049,8 +1201,61 @@ final class SessionController: ObservableObject {
         finish(.permissionRevoked, message: "The session ended because \(target.applicationName) is now excluded. Nothing more was sent.")
     }
 
+    /// An Accessibility refresh temporarily clears the last observation.
+    /// Preserve an existing opt-in during that gap. Enabling capture and
+    /// preparing an image still require a checked window.
+    private var continuousCaptureRefusal: SessionPrivacyRefusal? {
+        let refusal = dependencies.privacy?.remoteRefusal
+        return refusal == .unchecked ? nil : refusal
+    }
+
+    /// Between steps the stream keeps capturing for its idle time with no
+    /// step checking privacy, so every tick of the privacy watch re-reads the
+    /// refusal (Secure Event Input, exclusions, a password field in the newest
+    /// Accessibility read) and turns continuous capture off at once. `.unchecked` alone does not:
+    /// it holds during every Accessibility read, and no frame is used before
+    /// the next step's own read of the window.
+    private func checkContinuousCapturePrivacy() {
+        guard continuousCapture, let refusal = continuousCaptureRefusal else { return }
+        resetContinuousCapture("Continuous capture stopped. \(refusal.message)")
+    }
+
+    /// Runs the privacy watch exactly while continuous capture is on for a
+    /// live session, separately from window polling: a held window lookup or
+    /// geometry update never delays a refusal. Each tick is one synchronous
+    /// check on the main actor. The task holds the controller only during
+    /// that check, so it never keeps a released session alive.
+    private func syncPrivacyWatch() {
+        guard continuousCapture, !shutDown, endReason == nil,
+              let interval = dependencies.privacyCheckInterval.map(Self.nanoseconds), interval > 0 else {
+            privacyWatch?.cancel()
+            privacyWatch = nil
+            return
+        }
+        guard privacyWatch == nil else { return }
+        let clock = dependencies.clock
+        privacyWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                let (deadline, overflow) = clock.now().addingReportingOverflow(interval)
+                do { try await clock.sleep(until: overflow ? .max : deadline) } catch { return }
+                guard !Task.isCancelled, let self else { return }
+                self.checkContinuousCapturePrivacy()
+            }
+        }
+    }
+
+    nonisolated static func nanoseconds(_ duration: Duration) -> UInt64 {
+        let (seconds, attoseconds) = duration.components
+        guard seconds >= 0, attoseconds >= 0 else { return 0 }
+        let (whole, overflow) = UInt64(seconds).multipliedReportingOverflow(by: 1_000_000_000)
+        guard !overflow else { return .max }
+        let (total, carry) = whole.addingReportingOverflow(UInt64(attoseconds / 1_000_000_000))
+        return carry ? .max : total
+    }
+
     /// A remote step was refused for privacy (see ``SessionPrivacyRefusal``).
     private func privacyRefused(_ refusal: SessionPrivacyRefusal) {
+        resetContinuousCapture()
         guard !shutDown else { return }
         notice = refusal.message
     }
@@ -1063,6 +1268,8 @@ final class SessionController: ObservableObject {
     /// A frame the Accessibility scope did not accept (AX lagging the window
     /// server, a window briefly missing) is offered again, under a new
     /// revision, on the next refresh until the scope takes it.
+    /// Privacy is not checked here: the privacy watch does that on its own
+    /// schedule, so a slow lookup can't hold it back.
     func refreshTarget() async {
         guard let command, !shutDown, command.status.isActive else { return }
         let current = await dependencies.lookupWindow(target.windowNumber)
@@ -1110,6 +1317,9 @@ final class SessionController: ObservableObject {
     func refreshCapabilities(onScreen: Bool? = nil) {
         guard let command, !shutDown, command.status.isActive else { return }
         var inputs = dependencies.capabilityInputs()
+        if inputs.snapshot[.visualCapture] != .available {
+            resetContinuousCapture("Continuous capture is off because Screen Recording is no longer allowed for Swoop.")
+        }
         inputs.targetOnScreen = onScreen ?? appInputs.targetOnScreen
         guard inputs != appInputs else { return refreshAct() }
         appInputs = inputs
@@ -1136,7 +1346,10 @@ final class SessionController: ObservableObject {
             .store(in: &cancellables)
         command.$remote
             .sink { [weak self] remote in
-                MainActor.assumeIsolated { self?.remoteChanged(remote) }
+                MainActor.assumeIsolated {
+                    self?.remoteChanged(remote)
+                    self?.syncGoalImageStream(remote)
+                }
             }
             .store(in: &cancellables)
         command.$highlight
@@ -1148,17 +1361,14 @@ final class SessionController: ObservableObject {
         connections.$selection
             .dropFirst()
             .removeDuplicates()
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.endInteraction()
-                    self?.enqueueRemoteSync()
-                }
+            .sink { [weak self] selection in
+                MainActor.assumeIsolated { self?.selectionChanged(selection) }
             }
             .store(in: &cancellables)
         connections.$planAccounts
             .dropFirst()
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.enqueueRemoteSync() }
+            .sink { [weak self] accounts in
+                MainActor.assumeIsolated { self?.planAccountsChanged(accounts) }
             }
             .store(in: &cancellables)
         connections.invalidations
@@ -1298,6 +1508,16 @@ final class SessionController: ObservableObject {
 
     /// The image source withheld the image for the payload of `withheld.generation`.
     private func imageWasWithheld(_ withheld: PayloadImageLedger.Withheld) {
+        // Privacy and permission refusals end continuous capture, whichever
+        // step they were for. So does missing Accessibility evidence (an
+        // incomplete, stale or unreadable read before or after the capture):
+        // the image source reads unwrapped Accessibility, so the privacy
+        // guard never sees it, and the stream would keep receiving a window
+        // that could not be cleared of password fields.
+        switch withheld.reason {
+        case .privacy, .screenRecordingRequired, .accessibilityEvidence: resetContinuousCapture()
+        default: break
+        }
         guard !shutDown, command?.status.generation == withheld.generation else { return }
         imageWithheld = withheld
         // Image-enabled goals stop rather than silently switching to text.
@@ -1318,6 +1538,7 @@ final class SessionController: ObservableObject {
     private func finish(_ reason: ScopeEndReason, message: String, effectUncertain: Bool? = nil) {
         guard endReason == nil else { return }
         endReason = reason
+        syncGoalImageStream()
         endInteraction()
         pollTask?.cancel()
         pollTask = nil
@@ -1357,9 +1578,34 @@ final class SessionController: ObservableObject {
 
     // MARK: Remote selection
 
+    /// `$selection` delivers the new value. A different pair, or the same
+    /// pair with other verified capabilities (image support lost), turns
+    /// continuous capture off now: the update may wait behind earlier ones on
+    /// `remoteTail` before ``CommandSession/selectModel(_:_:signedIn:)``
+    /// withdraws anything. The same selection keeps it.
+    private func selectionChanged(_ selection: ModelSelection?) {
+        endInteraction()
+        if selection != continuousCaptureScope?.selection { resetContinuousCapture() }
+        enqueueRemoteSync()
+    }
+
+    /// `$planAccounts` delivers the new value. A plan account that is no
+    /// longer usable (missing, signed out, plan usage off) for the connection
+    /// continuous capture is on for turns it off now, as ``selectionChanged(_:)``
+    /// does; an ordinary refresh, and any other kind of connection, keeps it.
+    private func planAccountsChanged(_ accounts: [ConnectionID: PlanAccountSummary]) {
+        if let connection = continuousCaptureScope?.connection, !Self.isSignedIn(connection, planAccounts: accounts) {
+            resetContinuousCapture()
+        }
+        enqueueRemoteSync()
+    }
+
     private func connectionInvalidated(_ invalidation: ConnectionInvalidation) {
         endInteraction()
         consentPrompt = nil
+        // Consent is revoked once the queue reaches this update; capture
+        // stops now.
+        resetContinuousCapture()
         notice = invalidation.message
         if let id = invalidation.connectionID, let connections {
             switch invalidation.reason {
@@ -1372,24 +1618,31 @@ final class SessionController: ObservableObject {
                 break
             }
         }
-        let previous = remoteTail
-        remoteTail = Task { [weak self] in
-            await previous?.value
-            guard let self, let command = self.command, !self.shutDown else { return }
+        enqueueRemote { controller in
+            guard let command = controller.command, !controller.shutDown else { return }
             // The service already ended the coordinator's scope. Clear the
             // engine's consent too (a re-sign-in keeps the same IDs), return
             // to Guide and report the new selection. Nothing is resent.
             await command.revokeConsent()
             if command.status.mode == .act { command.setMode(.guide) }
-            await self.syncRemote()
+            await controller.syncRemote()
         }
     }
 
     private func enqueueRemoteSync() {
+        enqueueRemote { await $0.syncRemote() }
+    }
+
+    /// Runs `update` after every update queued before it, counted in
+    /// ``queuedRemoteUpdates`` until it returns.
+    private func enqueueRemote(_ update: @escaping @MainActor (SessionController) async -> Void) {
         let previous = remoteTail
+        queuedRemoteUpdates += 1
         remoteTail = Task { [weak self] in
             await previous?.value
-            await self?.syncRemote()
+            guard let self else { return }
+            await update(self)
+            self.queuedRemoteUpdates -= 1
         }
     }
 
@@ -1403,8 +1656,9 @@ final class SessionController: ObservableObject {
         let excluded = dependencies.privacy.map { $0.targetRefusal != nil } ?? false
         let connection = excluded ? nil : connections.selectedConnection.flatMap { connections.allowsNetwork($0) ? $0 : nil }
         let selection = connection == nil ? nil : connections.selection
-        let signedIn = connection.map { !isSigningOut($0.id, connections: connections) && Self.isSignedIn($0, connections: connections) }
-            ?? false
+        let signedIn = connection.map {
+            !isSigningOut($0.id, connections: connections) && Self.isSignedIn($0, planAccounts: connections.planAccounts)
+        } ?? false
         await command.selectModel(connection, selection, signedIn: signedIn)
         // Choose the default only between interactions. A previously granted
         // local-first scope never expands to cover every request.
@@ -1434,9 +1688,9 @@ final class SessionController: ObservableObject {
     /// API key and scripted connections hold a credential while they exist.
     /// A plan connection is usable when signed in with plan usage granted;
     /// an unchecked account cannot be offered for remote work.
-    static func isSignedIn(_ connection: ProviderConnection, connections: ConnectionsController) -> Bool {
+    static func isSignedIn(_ connection: ProviderConnection, planAccounts: [ConnectionID: PlanAccountSummary]) -> Bool {
         guard connection.kind == .chatGPTPlan else { return true }
-        guard let summary = connections.planAccounts[connection.id] else { return false }
+        guard let summary = planAccounts[connection.id] else { return false }
         return summary.isSignedIn && summary.planUsageEnabled
     }
 

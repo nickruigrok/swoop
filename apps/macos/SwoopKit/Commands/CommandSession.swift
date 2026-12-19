@@ -47,6 +47,13 @@ public struct CommandRemoteState: Sendable, Equatable {
     /// selection, scope or cancellation is still being applied. Don't show a
     /// consent prompt while it is nil; show it when it is published.
     public var consentOffer: CommandConsentOffer?
+    /// A different connection or model (or a lost availability) was reported
+    /// and is still waiting on the remote queue. Set synchronously, before
+    /// the selection suspends, while `connection`, `selection` and the
+    /// consent flags above still describe the old pair: nothing may start,
+    /// or keep running, under that pair's consent meanwhile. Clears when
+    /// every such selection was applied.
+    public var isChangingSelection = false
     /// Timing of the last transfer whose answer (proposal or failure) the
     /// engine accepted as current. Cleared by a new request, a selection or
     /// scope change, withdrawn consent and shutdown; never restored by a late answer.
@@ -475,6 +482,8 @@ public final class CommandSession: ObservableObject {
     private var providerGeneration: ProviderGeneration?
     /// Queued provider calls that will change the generation; no offer meanwhile.
     private var generationChanges = 0
+    /// Selections queued that change the pair (see ``CommandRemoteState/isChangingSelection``).
+    private var selectionChanges = 0
     private var lastOfferID: UInt64 = 0
 
     // MARK: Serialized background work
@@ -999,6 +1008,15 @@ public final class CommandSession: ObservableObject {
         let samePair = Self.sameConnection(remote.connection, connection)
             && Self.sameModel(remote.selection, binding)
         let available = signedIn && binding?.capabilities.structuredProposals.isVerified == true
+        // `remote` still shows the pair before any selection queued earlier:
+        // while one is pending, this one is a change as well.
+        let changing = !samePair || !available || selectionChanges > 0
+        if changing {
+            // Published before anything else, so an observer stops work
+            // bound to the old pair's consent before the offer is withdrawn.
+            selectionChanges += 1
+            if !remote.isChangingSelection { remote.isChangingSelection = true }
+        }
         dropQueuedAction()
         if !samePair || !available || !(binding?.capabilities.imageInput.isVerified ?? false) {
             // Consent (or image support) is withdrawn: no capture may start now.
@@ -1034,7 +1052,8 @@ public final class CommandSession: ObservableObject {
             } else {
                 generation = await assistant.generation
             }
-            await self?.remoteSelected(connection, binding, signedIn: signedIn, generation: generation, counted: !samePair || !available)
+            await self?.remoteSelected(connection, binding, signedIn: signedIn, generation: generation,
+                                       counted: !samePair || !available, changing: changing)
         }.value
     }
 
@@ -1056,8 +1075,9 @@ public final class CommandSession: ObservableObject {
 
     /// Applies a selection on the remote queue, in the order selections were made.
     private func remoteSelected(_ connection: ProviderConnection?, _ binding: ModelSelection?, signedIn: Bool,
-                                generation: ProviderGeneration, counted: Bool) {
+                                generation: ProviderGeneration, counted: Bool, changing: Bool) {
         if counted { generationChanges -= 1 }
+        if changing { selectionChanges -= 1 }
         providerGeneration = generation
         let ids = binding.map { (remoteID("c/\($0.connectionID)"), remoteID("m/\($0.connectionID)/\($0.modelID)/\($0.capabilities.outputMode.rawValue)")) } ?? (0, 0)
         remoteBinding = ids
@@ -1095,6 +1115,8 @@ public final class CommandSession: ObservableObject {
         apply { [engine, clock] () throws(CommandEngineError) in
             try engine.setRemote(connectionID: ids.0, modelID: ids.1, available: available, supportsImages: images, now: clock.now())
         }
+        // Cleared only once consent and availability above describe the new pair.
+        if remote.isChangingSelection, selectionChanges == 0 { remote.isChangingSelection = false }
         refreshOffer()
     }
 
@@ -1309,7 +1331,8 @@ public final class CommandSession: ObservableObject {
     /// (and `id`) while nothing it binds changes, so re-reporting the same
     /// selection does not invalidate a prompt on screen.
     private func refreshOffer() {
-        guard assistant != nil, status.isActive, let token = targetToken, generationChanges == 0, remote.isAvailable,
+        guard assistant != nil, status.isActive, let token = targetToken, generationChanges == 0, selectionChanges == 0,
+              remote.isAvailable,
               let connection = remote.connection, let selection = remote.selection, let generation = providerGeneration else {
             if remote.consentOffer != nil { remote.consentOffer = nil }
             return

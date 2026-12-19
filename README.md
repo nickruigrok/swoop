@@ -69,6 +69,21 @@ Choose **Correct…** to change a model goal while it runs, waits for approval o
 
 The model receives the original goal, up to two recent corrections, up to eight verified step summaries and a flag indicating whether an action may have taken effect. This context cannot authorize an action or supply text to insert. Earlier images are never resent. The same consent, text review and image approval rules apply.
 
+### Window images and continuous capture
+
+Window images are a separate opt-in after text consent. With model interpretation, each step captures one fresh image of the selected window. Swoop shows that exact image and sends it only after you approve it. Nothing is sent for a rejected image.
+
+Continuous capture is a second opt-in, off by default and available only while window images are on. Instead of a screenshot per step, Swoop keeps one stream of the window. The stream starts only inside a step whose checks pass. It stops 20 seconds after the last step and restarts with the next one. Turning it off, turning window images off, switching connection or model, losing Screen Recording, a privacy refusal or ending the session stops the stream at once and releases its buffers. You must turn it on again afterward.
+
+Privacy checks for each image, streamed or not:
+
+- The app is identified and not excluded, Screen Recording is granted and no app holds Secure Event Input (a password is being typed).
+- A complete Accessibility read of the window shows no password field.
+- For a streamed frame, these checks also run before the stream starts and immediately before the native start, including whether continuous capture is still on. They run again while the step waits and before the frame is returned. Only a frame presented after the step's checks began counts. Otherwise the step takes one screenshot.
+- After the capture, Swoop reads the window with Accessibility again and checks its identity, position and Secure Event Input before preparing the image.
+
+Limitation: privacy checks run per step, not per frame. During the 20 seconds after a step, the stream keeps receiving the window's frames, including a password field that appears in it. Swoop drops these frames on arrival and never keeps or sends them. While continuous capture is on, it checks about every 250 ms for Secure Event Input, an exclusion and a password field in its newest Accessibility read. This check runs on its own schedule, so a slow window lookup can't hold it back. The interval is a target, not a guarantee: a busy Mac can delay a check. If any of them refuses, continuous capture turns off at once. A password field that appears without Secure Event Input is caught only by the next step's Accessibility read. That read withholds the image and turns continuous capture off.
+
 ### Try the observation demo
 
 1. Run `make run-fixture` and `make run`.

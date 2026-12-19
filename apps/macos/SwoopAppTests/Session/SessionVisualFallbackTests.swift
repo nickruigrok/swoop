@@ -491,7 +491,7 @@ final class SyntheticFrames: VisualFrameSource, @unchecked Sendable {
     func hasScreenCapturePermission() -> Bool { permission }
 
     func capture(_ identity: VisualWindowIdentity, maxLongEdge: UInt32, tolerance: CGFloat,
-                 beforeScreenshot: VisualPreScreenshotCheck) async throws(VisualGuidanceFailure) -> CapturedWindowImage {
+                 beforeScreenshot: @escaping VisualPreScreenshotCheck) async throws(VisualGuidanceFailure) -> CapturedWindowImage {
         try beforeScreenshot()
         guard let size = try? CoreEngine.recommendedCaptureSize(windowSize: identity.frame.size, scale: 2, maxLongEdge: maxLongEdge)
         else { throw .invalidFrame }
@@ -510,13 +510,19 @@ final class SyntheticFrames: VisualFrameSource, @unchecked Sendable {
 }
 
 /// A session controller wired like production for visual help: privacy
-/// guard, real image source and ledger, connection layer, scripted provider.
+/// guard, real image source and ledger, connection layer, scripted provider,
+/// and optionally the window stream for model goals in front of the frames.
 @MainActor
 final class VisualHarness {
+    let privacy: SessionPrivacyGuard
     let gate = DispatchGate()
     let window: FakeSettingsWindow
     let scope: ScopeRecordingAccessibility
     let frames: SyntheticFrames
+    let windowStream = SyntheticWindowStream()
+    /// Set with `streaming`: what production uses for model goal images
+    /// under continuous capture.
+    let goalStream: StreamedVisualFrameSource?
     let ledger = PayloadImageLedger()
     let imageSource: SessionImageSource
     let remote: SessionRemoteFixture
@@ -524,36 +530,75 @@ final class VisualHarness {
     let clock = SessionTestClock()
     let controller: SessionController
     var inputs: SessionCapabilityInputs
+    /// What `IsSecureEventInputEnabled` reports to the privacy guard.
+    let secureInput = OSAllocatedUnfairLock(initialState: false)
+    /// When set, every window lookup waits until it is released.
+    var lookupHold: SessionLatch?
+    /// Window lookups that have not returned yet.
+    private(set) var lookupsInFlight = 0
 
     var command: CommandSession { controller.command! }
 
     init(steps: [ScriptedProvider.Step] = [], screenRecording: Bool = true, extra: [AccessibilityElement] = [],
-         exclusions: Set<String> = []) {
+         exclusions: Set<String> = [], streaming: Bool = false, stored: StoredState? = nil) {
         window = FakeSettingsWindow(targetProcessID: SessionHarness.targetPID, extra: extra)
         scope = ScopeRecordingAccessibility(window)
         frames = SyntheticFrames(permission: screenRecording)
         inputs = SessionCapabilityInputs(screenRecordingGranted: screenRecording, imageSourceAvailable: true,
                                          voice: .available, shortcut: .unassigned)
-        remote = SessionRemoteFixture(steps: steps)
+        remote = SessionRemoteFixture(steps: steps, stored: stored)
+        let secureInput = secureInput
         let privacy = SessionPrivacyGuard(targetBundleIdentifier: SyntheticFrames.bundle, userExclusions: exclusions,
-                                          secureInputActive: { false })
+                                          secureInputActive: { secureInput.withLock { $0 } })
+        self.privacy = privacy
         let frames = frames
+        let windowStream = windowStream
+        let goalStream = streaming ? StreamedVisualFrameSource(fallback: frames, scale: { _ in 2 }, captureFactory: { _, clock, store, onSample, _ in
+            try windowStream.attach(clock: clock, frames: store, onSample: onSample)
+            return windowStream
+        }, hostNow: { windowStream.hostNow() }) : nil
+        self.goalStream = goalStream
+        let source: any VisualFrameSource = goalStream ?? frames
         gated = GatedAssistant(remote.connections.accounts.coordinator)
         imageSource = SessionImageSource(
-            acquirer: { VisualGuidanceAcquirer(source: frames, policy: privacy.policy, ownProcessID: SessionHarness.ownPID) },
+            acquirer: { VisualGuidanceAcquirer(source: source, policy: privacy.policy, ownProcessID: SessionHarness.ownPID) },
             accessibility: scope, gate: gate, target: SessionHarness.window, sessionID: 1, ledger: ledger,
             captureAllowed: { frames.permission })
         let box = VisualHarnessBox()
         controller = SessionController(target: SessionHarness.window, connections: remote.connections, dependencies: .init(
             accessibility: scope, gate: gate, takeover: nil, assistant: gated,
-            imageSource: imageSource, imageLedger: ledger, clock: clock,
-            lookupWindow: { _ in SessionHarness.window },
+            imageSource: imageSource, imageLedger: ledger, goalImageStream: goalStream, clock: clock,
+            lookupWindow: { _ in
+                await box.harness?.lookUp()
+                return SessionHarness.window
+            },
             returnFocus: { _ in true },
             isTrusted: { true },
             inputMonitoringGranted: { false },
             capabilityInputs: { box.harness?.inputs ?? SessionCapabilityInputs() },
-            pollInterval: nil, privacy: privacy))
+            pollInterval: nil, privacyCheckInterval: .nanoseconds(Int64(Self.privacyInterval)), privacy: privacy))
         box.harness = self
+    }
+
+    private func lookUp() async {
+        guard let hold = lookupHold else { return }
+        lookupsInFlight += 1
+        await hold.wait()
+        lookupsInFlight -= 1
+    }
+
+    /// The privacy watch's interval on the test clock.
+    nonisolated static let privacyInterval: UInt64 = 250_000_000
+
+    /// The privacy watch is waiting for its next tick.
+    var privacyWatchWaiting: Bool { clock.hasSleeper(until: clock.now() + Self.privacyInterval) }
+
+    /// Waits until the privacy watch sleeps, lets one tick pass and waits
+    /// until its check ran: it sleeps again, or continuous capture stopped.
+    func privacyTick() async -> Bool {
+        guard await eventuallyTrue({ self.privacyWatchWaiting }) else { return false }
+        clock.advance(by: Self.privacyInterval)
+        return await eventuallyTrue { self.privacyWatchWaiting || !self.controller.continuousCapture }
     }
 
     func start() async {

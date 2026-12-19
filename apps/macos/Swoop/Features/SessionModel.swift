@@ -87,12 +87,18 @@ final class SessionModel: ObservableObject {
         let takeover = TakeoverMonitor(source: input, gate: gate, exemption: exemption.isExempt)
         let activity = CaptureActivity()
         let ledger = PayloadImageLedger { capturing in activity.isCapturing = capturing }
+        // Window images for model goals come from one stream of this window
+        // only under the separate continuous capture opt-in; otherwise, and
+        // for everything else, each image is one screenshot.
+        let goalImageStream = StreamedVisualFrameSource(
+            scale: { frame in await MainActor.run { ScreenCoordinates.backingScale(forGlobal: frame) } },
+            captureFactory: StreamedVisualFrameSource.screenCaptureFactory())
         let imageSource = SessionImageSource(
-            acquirer: { VisualGuidanceAcquirer(policy: privacy.policy) }, accessibility: accessibility, gate: gate, target: target,
-            sessionID: Self.nextSessionID(), ledger: ledger, captureAllowed: { CGPreflightScreenCaptureAccess() })
+            acquirer: { VisualGuidanceAcquirer(source: goalImageStream, policy: privacy.policy) }, accessibility: accessibility, gate: gate,
+            target: target, sessionID: Self.nextSessionID(), ledger: ledger, captureAllowed: { CGPreflightScreenCaptureAccess() })
         controller = SessionController(target: target, connections: connections, dependencies: .init(
             accessibility: accessibility, gate: gate, takeover: takeover,
-            assistant: connections?.accounts.coordinator, imageSource: imageSource, imageLedger: ledger,
+            assistant: connections?.accounts.coordinator, imageSource: imageSource, imageLedger: ledger, goalImageStream: goalImageStream,
             // The window server query runs off the main thread.
             lookupWindow: { number in await Task.detached { WindowCatalog.lookup(windowNumber: number) }.value },
             returnFocus: { await FocusHandBack.activate($0) },

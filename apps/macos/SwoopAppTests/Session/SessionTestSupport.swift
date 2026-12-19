@@ -53,6 +53,11 @@ final class SessionTestClock: CommandClock, @unchecked Sendable {
         }
     }
 
+    /// Whether something sleeps until exactly `deadline`.
+    func hasSleeper(until deadline: UInt64) -> Bool {
+        lock.withLock { sleepers.values.contains { $0.deadline == deadline } }
+    }
+
     func advance(by nanoseconds: UInt64) {
         let due = lock.withLock { () -> [Sleeper] in
             current += nanoseconds
@@ -613,12 +618,18 @@ final class SessionRemoteFixture {
     let scripted: ScriptedProvider
     let accounts: ProviderAccounts
     let connections: ConnectionsController
+    /// Set when built over an earlier run's state: `ready()` then reads its
+    /// selected plan account instead of adding a scripted connection.
+    let stored: StoredState?
     private var baseline = 0
 
-    init(steps: [ScriptedProvider.Step] = [], remoteProvidersEnabled: Bool = true) {
+    init(steps: [ScriptedProvider.Step] = [], remoteProvidersEnabled: Bool = true, stored: StoredState? = nil) {
+        self.stored = stored
         // The first two answers serve the capability test in `ready()`.
         scripted = ScriptedProvider(steps: [.respond(sessionProposal("focus", element: "e1")), .respond(#"{"color":"green"}"#)] + steps)
-        accounts = ProviderAccounts(preferences: SessionMemoryPreferences(), secrets: SessionMemorySecrets(), transport: transport,
+        let preferences: any ProviderPreferencesStore = stored?.preferences ?? SessionMemoryPreferences()
+        let secrets: any SecretStore = stored?.secrets ?? SessionMemorySecrets()
+        accounts = ProviderAccounts(preferences: preferences, secrets: secrets, transport: transport,
                                     browser: { _ in false }, callbackListener: { SessionInertListener() }, scripted: scripted)
         connections = ConnectionsController(accounts: accounts, configuration: .init(
             remoteProvidersEnabled: remoteProvidersEnabled, offersScriptedProvider: true))
@@ -628,6 +639,11 @@ final class SessionRemoteFixture {
     @discardableResult
     func ready() async -> ConnectionID {
         await connections.start()
+        if stored != nil {
+            // As when entering a session: only the selected plan account is read.
+            await connections.refreshSelectedPlan()
+            return connections.selection!.connectionID
+        }
         await connections.addScriptedConnection()
         let id = connections.connections[0].id
         await connections.select(id, model: Self.model)
