@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 /// Nothing here prompts or contacts a provider until the user clicks.
 struct SettingsView: View {
     let voice: VoiceServices
+    @ObservedObject var showSwoopShortcut: TalkShortcutService
     let connections: ConnectionsController
     let exclusions: ExcludedApplicationsStore
     @State private var screenRecording = Permissions.screenRecordingGranted
@@ -18,6 +19,15 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section("Behavior") {
+                LabeledContent("Show Swoop") {
+                    ShortcutRecorder(service: showSwoopShortcut, other: voice.shortcut)
+                }
+                Text(ShowSwoopText.status(showSwoopShortcut.status))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if case .unavailable = showSwoopShortcut.status {
+                    Button("Try Again") { showSwoopShortcut.activate() }
+                }
                 LabeledContent("Default mode", value: "Guide, for every new session")
                 LabeledContent("Act mode") {
                     Text(accessibility && inputMonitoring
@@ -25,7 +35,7 @@ struct SettingsView: View {
                          : "Needs Accessibility and Input Monitoring")
                 }
             }
-            VoiceSettingsSection(pushToTalk: voice.pushToTalk, shortcut: voice.shortcut)
+            VoiceSettingsSection(pushToTalk: voice.pushToTalk, shortcut: voice.shortcut, showSwoopShortcut: showSwoopShortcut)
             ConnectionSettingsSections(controller: connections)
             Section("Permissions") {
                 permissionRow("Accessibility", granted: accessibility,
@@ -106,13 +116,14 @@ struct SettingsView: View {
 private struct VoiceSettingsSection: View {
     @ObservedObject var pushToTalk: PushToTalkController
     @ObservedObject var shortcut: TalkShortcutService
+    let showSwoopShortcut: TalkShortcutService
 
     var body: some View {
         Section("Voice") {
             LabeledContent("Status", value: statusText)
             VoiceCapabilityView(pushToTalk: pushToTalk)
             LabeledContent("Talk shortcut") {
-                TalkShortcutRecorder(service: shortcut)
+                ShortcutRecorder(service: shortcut, other: showSwoopShortcut)
             }
             Text(VoiceText.shortcutStatus(shortcut.status))
                 .font(.caption)

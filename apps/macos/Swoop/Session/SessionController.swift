@@ -610,6 +610,27 @@ final class SessionController: ObservableObject {
         conversation.stop(.typed)
     }
 
+    /// The Show Swoop shortcut fired. Called synchronously from its callback,
+    /// before Swoop activates or shows anything, with where it was pressed
+    /// (read before activation).
+    ///
+    /// Pressed in another app it is an ordinary key press there, although
+    /// the window server delivers it to Swoop and input observation exempts
+    /// it like a key in the panel (``CommandSession/keyPressedOutsideSwoop()``):
+    /// Act, an approval and a request waiting for the focus hand-back or an
+    /// outstanding dispatch stop as for any takeover. Hands-free ends now as
+    /// for typing, in any phase and also without input observation, and a
+    /// transcript of its turn that arrives later is discarded. Push to talk
+    /// keeps its transcript, as for any typing. Pressed in one of Swoop's own
+    /// windows it changes nothing, like any key in the panel.
+    func showSwoopPressed(_ origin: ShowSwoopOrigin) {
+        guard origin == .otherApplication, !shutDown, let command else { return }
+        command.keyPressedOutsideSwoop()
+        // An idle gate already reported typing; a running request or an
+        // approval does not, and hands-free must not wait for the next sync.
+        if let conversation, conversation.phase.isOn, conversation.typingSource === self { conversation.stop(.typed) }
+    }
+
     /// Whether a key press was observed since the conversation of hands-free `press` started.
     private func typedDuringHandsFree(_ press: UInt64) -> Bool {
         guard let watch = handsFreeTyping, watch.press == press else { return false }

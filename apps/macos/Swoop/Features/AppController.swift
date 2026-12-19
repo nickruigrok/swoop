@@ -20,6 +20,11 @@ final class AppController {
     private var lastEndNotice: String?
     /// Created on first use; creating it prompts for nothing and opens nothing.
     private lazy var voice = VoiceServices.live()
+    /// Optional and app-wide. Registers nothing until the user chooses a
+    /// shortcut, and never uses voice.
+    private let showSwoopShortcut = TalkShortcutService(
+        registrar: CarbonHotKeyRegistrar.shared,
+        store: UserDefaultsTalkShortcutStore(key: UserDefaultsTalkShortcutStore.showSwoopKey))
     /// Optional remote help.
     /// Created on first use; construction reads nothing and sends nothing.
     private lazy var connections: ConnectionsController = {
@@ -55,6 +60,7 @@ final class AppController {
             let pid = app.processIdentifier
             MainActor.assumeIsolated { self?.lastExternalApplication = pid }
         }
+        showSwoopShortcut.activate(onPress: { [weak self] in self?.showSwoop() })
     }
 
     func start() {
@@ -65,6 +71,21 @@ final class AppController {
         let notice = lastEndNotice
         lastEndNotice = nil
         showPicker(notice: notice, handoff: nil)
+    }
+
+    /// The Show Swoop shortcut: brings forward what is open, or starts choosing a window.
+    private func showSwoop() {
+        // Before anything below activates Swoop: the window server delivers
+        // the shortcut to Swoop, where input observation exempts it as panel
+        // input, so pressed in another app the session hears of it here.
+        session?.showSwoopPressed(ShowSwoopOrigin(
+            swoopIsActive: NSApp.isActive, frontmostProcess: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            ownProcess: ProcessInfo.processInfo.processIdentifier))
+        switch ShowSwoopRoute(pickerVisible: pickerPanel?.isVisible == true, sessionOpen: session != nil && sessionPanel != nil) {
+        case .picker: if let pickerPanel { present(pickerPanel) }
+        case .session: if let sessionPanel { present(sessionPanel) }
+        case .chooseWindow: start()
+        }
     }
 
     /// The user asked, from the session panel, to move to another window.
@@ -169,7 +190,8 @@ final class AppController {
             )
             window.title = "Swoop Settings"
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: SettingsView(voice: voice, connections: connections, exclusions: exclusions))
+            window.contentView = NSHostingView(rootView: SettingsView(voice: voice, showSwoopShortcut: showSwoopShortcut,
+                                                                  connections: connections, exclusions: exclusions))
             window.center()
             settingsWindow = window
         }
@@ -182,6 +204,7 @@ final class AppController {
     }
 
     func shutDown() {
+        showSwoopShortcut.deactivate()
         session?.end(reason: .quit)
     }
 

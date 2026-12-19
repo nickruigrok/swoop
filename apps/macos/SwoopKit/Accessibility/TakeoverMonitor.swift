@@ -170,8 +170,11 @@ public enum TakeoverSignal: Sendable, Equatable {
 /// allowed while awaiting approval is not forwarded either: it was decided as
 /// it was observed, and its late signal must not interrupt the work an Approve
 /// started in the same generation. Stop and Escape cancel through
-/// ``DispatchGate/cancel(_:)`` directly. Everything else, including events
-/// whose destination or origin is unknown, yields to the user.
+/// ``DispatchGate/cancel(_:)`` directly. A global shortcut pressed in another
+/// app is delivered to Swoop's own process, so it is exempt here: its owner
+/// reports it instead (``CommandSession/keyPressedOutsideSwoop()``).
+/// Everything else, including events whose destination or origin is unknown,
+/// yields to the user.
 ///
 /// While the gate is idle nothing is forwarded or cancelled, but a
 /// non-exempt key press is reported as ``TakeoverSignal/typing`` (and counted

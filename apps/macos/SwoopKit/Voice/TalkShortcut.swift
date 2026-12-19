@@ -171,6 +171,8 @@ public enum TalkShortcutRejection: Error, Sendable, Equatable, Hashable {
     case needsTwoModifiers
     /// macOS uses this combination.
     case reservedBySystem
+    /// Another Swoop shortcut already uses this combination.
+    case usedBySwoop
 
     public var message: String {
         switch self {
@@ -178,6 +180,7 @@ public enum TalkShortcutRejection: Error, Sendable, Equatable, Hashable {
         case .escapeReserved: "Escape cancels a request. Choose another key."
         case .needsTwoModifiers: "Use two of Control, Option and Command with a key, or a function key."
         case .reservedBySystem: "macOS uses this shortcut. Choose another."
+        case .usedBySwoop: "Swoop already uses this shortcut. Choose another."
         }
     }
 }

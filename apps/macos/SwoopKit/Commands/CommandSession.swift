@@ -1720,6 +1720,43 @@ public final class CommandSession: ObservableObject {
         apply { [engine, clock] () throws(CommandEngineError) in try engine.escape(now: clock.now()) }
     }
 
+    /// A key press in another app that input observation could not attribute
+    /// there: a global shortcut (Show Swoop) that the window server delivers
+    /// to Swoop's own process, which the monitor exempts like a key in the
+    /// panel. Call it synchronously when the shortcut fires, before Swoop
+    /// activates or shows anything.
+    ///
+    /// It is decided exactly as such a key press observed by the monitor:
+    /// the same gate step, then the same signals in the same order, handled
+    /// now instead of from the lossy stream. Acting work is interrupted (and
+    /// may be resumed as after any takeover), a pending approval or text
+    /// review is withdrawn, a request waiting for an outstanding dispatch or
+    /// for a focus hand-back never starts, and the gate counts the press as
+    /// typing, which ends hands-free and discards a later transcript of its
+    /// turn. The gate counts it also while input observation is not running.
+    /// Nothing about the key is kept.
+    ///
+    /// When observation already took this press (or earlier input) over (the
+    /// gate was cancelled first), the gate is not cancelled again, but that
+    /// recorded takeover is reconciled now, exactly as its `.cancelled`
+    /// notice would be: the monitor's notices are lossy and can all have been
+    /// pushed out by typing notices. Work already interrupted or retired is
+    /// not interrupted a second time, by this or by the late notices.
+    public func keyPressedOutsideSwoop() {
+        let now: @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
+        let key = ObservedInput(kind: .key, destination: .otherApplication, provenance: .physical, isRelease: false,
+                                uptimeNanoseconds: now())
+        let decided = gate.handleInput(key, isExempt: false, now: now)
+        if let cancelled = decided.cancelled {
+            receive(.cancelled(generation: cancelled, reason: .userInput))
+        } else if let recorded = gate.cancellation(forGeneration: decided.generation),
+                  recorded == .userInput || recorded == .observationLost {
+            receive(.cancelled(generation: decided.generation, reason: recorded))
+        }
+        if decided.phase != .idle { receive(.input(key, generation: decided.generation)) }
+        if decided.phase == .idle, decided.typed { receive(.typing) }
+    }
+
     private func receive(_ signal: TakeoverSignal) {
         guard status.isActive else { return }
         // Any notice may follow input that moved the controls. Notices can be

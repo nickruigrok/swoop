@@ -1005,4 +1005,110 @@ struct SessionHandsFreeTests {
         #expect(h.command.approval == nil)
         #expect(h.session.accessibility.performed.isEmpty)
     }
+
+    // MARK: Show Swoop pressed in another app
+
+    /// F13 has no modifier, so no modifier press reaches the event tap first.
+    private static let f13 = Int64(TalkShortcut.Key.f13)
+
+    /// Starts hands-free, with or without input observation, until its first turn listens.
+    private func handsFreeListening(monitored: Bool) async -> HandsFreeHarness {
+        let h = HandsFreeHarness(takeover: monitored)
+        #expect(await h.session.start())
+        await h.settle()
+        #expect(h.session.controller.typingStopsHandsFree == monitored)
+        #expect(h.conversation.start())
+        await h.settle()
+        #expect(h.conversation.phase == .listening)
+        return h
+    }
+
+    @Test("Show Swoop pressed in another app ends a listening turn at once, also without Input Monitoring",
+          arguments: [true, false])
+    func showSwoopEndsListening(monitored: Bool) async {
+        let h = await handsFreeListening(monitored: monitored)
+        let handle = h.handle
+        handle.events(.partial("show me the search field"))
+        // The window server delivers the shortcut to Swoop: the tap exempts it.
+        h.session.input.key(.keyDown, keyCode: Self.f13, to: SessionHarness.ownPID)
+        await h.settle()
+        #expect(h.conversation.phase == .listening, "the event tap alone misses it")
+        h.session.controller.showSwoopPressed(.otherApplication)
+        #expect(h.conversation.phase == .off, "before Swoop activates")
+        #expect(h.conversation.lastEnd == .typed)
+        #expect(handle.closed, "the microphone closed")
+        handle.events(.final("show me the search field"))
+        await h.settle()
+        await expectDiscarded(h)
+    }
+
+    @Test("A transcript that reaches the session after Show Swoop was pressed elsewhere is discarded, also without Input Monitoring",
+          arguments: [true, false])
+    func showSwoopDiscardsLateTranscript(monitored: Bool) async {
+        let h = await handsFreeListening(monitored: monitored)
+        h.handle.events(.final("show me the search field"))
+        #expect(h.conversation.phase == .waiting, "the turn ended; its transcript is still on its way")
+        h.session.controller.showSwoopPressed(.otherApplication)
+        #expect(h.conversation.phase == .off)
+        await h.settle()
+        #expect(h.session.controller.notice?.contains("You typed while hands-free was on") == true)
+        await expectDiscarded(h)
+    }
+
+    @Test("Show Swoop pressed in Swoop's own window keeps hands-free listening")
+    func showSwoopInOwnWindowKeepsListening() async {
+        let h = await handsFreeListening(monitored: true)
+        let typing = h.session.gate.state.typingRevision
+        h.session.input.key(.keyDown, keyCode: Self.f13, to: SessionHarness.ownPID)
+        h.session.controller.showSwoopPressed(.swoop)
+        await h.settle()
+        #expect(h.conversation.phase == .listening)
+        #expect(h.session.gate.state.typingRevision == typing)
+        h.handle.events(.final("show me the search field"))
+        await h.settle()
+        #expect(h.command.highlight?.label == "Search")
+    }
+
+    @Test("Show Swoop pressed elsewhere keeps push to talk's transcript, as typing does")
+    func showSwoopKeepsPushToTalk() async {
+        let h = HandsFreeHarness()
+        #expect(await h.session.start())
+        await h.settle()
+        #expect(h.pushToTalk.press(.holdButton))
+        await h.settle()
+        h.handle.events(.partial("show me the search field"))
+        h.session.controller.showSwoopPressed(.otherApplication)
+        await h.settle()
+        #expect(h.pushToTalk.phase == .listening(.holdButton))
+        h.pushToTalk.release(.holdButton)
+        h.handle.events(.final("show me the search field"))
+        await h.settle()
+        #expect(h.command.highlight?.label == "Search")
+        #expect(h.session.controller.notice == nil)
+    }
+
+    @Test("Show Swoop pressed in another app withdraws an Act approval and ends hands-free waiting on it; nothing is done")
+    func showSwoopWithdrawsApproval() async throws {
+        let (remote, h) = try await goalAwaitingApproval([.respond(sessionProposal("focus", element: "e1"))])
+        #expect(h.conversation.start())
+        await h.settle()
+        #expect(h.conversation.phase == .awaitingApproval)
+        let approval = try #require(h.command.approval)
+        h.session.input.key(.keyDown, keyCode: Self.f13, to: SessionHarness.ownPID)
+        await h.settle()
+        #expect(h.command.approval != nil, "the tap exempts it")
+        h.session.controller.showSwoopPressed(.otherApplication)
+        #expect(h.command.approval == nil, "withdrawn before Swoop shows its panel")
+        #expect(h.conversation.phase == .off)
+        #expect(h.conversation.lastEnd == .typed)
+        // A late click on the old card does nothing.
+        await h.session.controller.approve(approval)
+        for _ in 0..<3 {
+            h.clock.advance(by: h.conversation.configuration.turnGapNanoseconds)
+            await h.settle()
+        }
+        #expect(h.session.accessibility.performed.isEmpty)
+        #expect(await remote.bodies.count == 1, "nothing more was sent")
+        #expect(h.engine.handles.isEmpty, "the microphone never opened")
+    }
 }

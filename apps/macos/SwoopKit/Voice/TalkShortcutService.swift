@@ -59,7 +59,7 @@ public protocol HotKeyRegistrar: AnyObject {
     ) throws(HotKeyRegistrationError) -> any HotKeyRegistration
 }
 
-/// Persists the talk shortcut in Swoop's own preferences.
+/// Persists a Swoop shortcut in Swoop's own preferences.
 @MainActor
 public protocol TalkShortcutStore: AnyObject {
     func load() -> TalkShortcut?
@@ -70,6 +70,8 @@ public protocol TalkShortcutStore: AnyObject {
 @MainActor
 public final class UserDefaultsTalkShortcutStore: TalkShortcutStore {
     public static let defaultKey = "voice.talkShortcut"
+    /// The optional app-wide Show Swoop shortcut. Absent until the user chooses one.
+    public static let showSwoopKey = "app.showSwoopShortcut"
 
     private let defaults: UserDefaults
     private let key: String
@@ -122,11 +124,14 @@ public enum TalkShortcutStatus: Sendable, Equatable, Hashable {
     }
 }
 
-/// Owns the user-configurable talk shortcut: validation, persistence and
-/// registration, plus press/release delivery.
+/// Owns a user-configurable shortcut: validation, persistence and
+/// registration, plus press/release delivery. Swoop has two: the talk
+/// shortcut, bound to push to talk, and the optional Show Swoop shortcut
+/// (see ``activate(onPress:)``).
 ///
-/// - Nothing is registered until ``activate()``; register only while voice is
-///   enabled (for example while a session panel is open).
+/// - Nothing is registered until ``activate()``; the talk shortcut is
+///   registered only while voice is enabled (for example while a session
+///   panel is open).
 /// - Repeated key-downs are coalesced into one ``TalkShortcutEvent/pressed``.
 /// - Whenever the registration goes away while the key is held (deactivate,
 ///   change, recording a new shortcut), ``TalkShortcutEvent/interrupted`` is
@@ -150,6 +155,9 @@ public final class TalkShortcutService: ObservableObject {
     @Published public private(set) var isHeld = false
     /// Whether Escape cancels the current hold from any app.
     @Published public private(set) var cancelKeyStatus: TalkCancelKeyStatus = .inactive
+    /// True while a recorder captures a combination (for this or another
+    /// Swoop shortcut). Nothing is registered meanwhile.
+    @Published public private(set) var isRecording = false
 
     /// Press, release and cancel, on the main actor. See ``PushToTalkController/bind(to:)``.
     public var onEvent: (@MainActor (TalkShortcutEvent) -> Void)?
@@ -158,7 +166,6 @@ public final class TalkShortcutService: ObservableObject {
     private let store: any TalkShortcutStore
     private var shortcut: TalkShortcut?
     private var wantsActive = false
-    private var isRecording = false
     // Main actor only; `nonisolated(unsafe)` so `deinit` can unregister them.
     private nonisolated(unsafe) var registration: (any HotKeyRegistration)?
     private var registeredShortcut: TalkShortcut?
@@ -206,6 +213,23 @@ public final class TalkShortcutService: ObservableObject {
         reconcile(forceRetry: true)
     }
 
+    /// Sets `newShortcut` unless `other` already uses it, so Swoop's
+    /// shortcuts never share a combination. On rejection nothing changes.
+    public func setShortcut(_ newShortcut: TalkShortcut?, distinctFrom other: TalkShortcutService) throws(TalkShortcutRejection) {
+        if let newShortcut, newShortcut == other.currentShortcut { throw .usedBySwoop }
+        try setShortcut(newShortcut)
+    }
+
+    /// Starts listening for a shortcut that runs `action` once per press.
+    /// Independent of voice and push to talk: it never takes Escape and
+    /// ignores key repeats, release and interruption.
+    public func activate(onPress action: @escaping @MainActor () -> Void) {
+        onEvent = { event in
+            if event == .pressed { action() }
+        }
+        activate()
+    }
+
     /// Starts listening for the shortcut. Also retries once after `.unavailable`.
     public func activate() {
         wantsActive = true
@@ -219,7 +243,7 @@ public final class TalkShortcutService: ObservableObject {
     }
 
     /// Unregisters while a recorder captures a new combination, so pressing
-    /// the current shortcut records it instead of talking.
+    /// the current shortcut records it instead of triggering it.
     public func beginRecording() {
         isRecording = true
         reconcile(forceRetry: false)

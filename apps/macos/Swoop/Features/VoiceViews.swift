@@ -363,15 +363,18 @@ struct VoiceCapabilityView: View {
     }
 }
 
-/// Settings control that records the talk shortcut. While recording, the
-/// current shortcut is unregistered so pressing it records instead of talking.
-struct TalkShortcutRecorder: View {
+/// Settings control that records one of Swoop's shortcuts. While recording,
+/// both shortcuts are unregistered, so pressing either records it instead of
+/// triggering it, and the other shortcut's recorder is disabled.
+struct ShortcutRecorder: View {
     @ObservedObject var service: TalkShortcutService
-    @StateObject private var recorder: TalkShortcutRecording
+    @ObservedObject var other: TalkShortcutService
+    @StateObject private var recorder: ShortcutRecording
 
-    init(service: TalkShortcutService) {
+    init(service: TalkShortcutService, other: TalkShortcutService) {
         self.service = service
-        _recorder = StateObject(wrappedValue: TalkShortcutRecording(service: service))
+        self.other = other
+        _recorder = StateObject(wrappedValue: ShortcutRecording(service: service, other: other))
     }
 
     var body: some View {
@@ -383,7 +386,7 @@ struct TalkShortcutRecorder: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
                         .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.accentColor))
-                        .accessibilityLabel("Recording. Press the new talk shortcut, or Escape to cancel.")
+                        .accessibilityLabel("Recording. Press the new shortcut, or Escape to cancel.")
                     Button("Cancel") { recorder.stop() }
                 } else {
                     Text(service.currentShortcut?.displayString ?? "Unassigned")
@@ -402,93 +405,12 @@ struct TalkShortcutRecorder: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .disabled(other.isRecording && !recorder.isRecording)
         .onDisappear { recorder.stop() }
         // Closing or leaving the recorder's window ends recording, so the
-        // shortcut is restored. Other windows resigning key are ignored.
+        // shortcuts are restored. Other windows resigning key are ignored.
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { notification in
             recorder.windowResignedKey(notification.object as? NSWindow)
         }
-    }
-}
-
-@MainActor
-final class TalkShortcutRecording: ObservableObject {
-    @Published private(set) var isRecording = false
-    @Published private(set) var message: String?
-    private weak var service: TalkShortcutService?
-    /// The window that was key when recording started.
-    private weak var window: NSWindow?
-    // Read in `deinit`, which is nonisolated; written only on the main actor.
-    private nonisolated(unsafe) var monitor: Any?
-    private nonisolated(unsafe) var recordingService: TalkShortcutService?
-
-    init(service: TalkShortcutService) {
-        self.service = service
-    }
-
-    deinit {
-        // Never leave a key monitor installed or the shortcut unregistered.
-        guard monitor != nil || recordingService != nil else { return }
-        nonisolated(unsafe) let monitor = monitor
-        let service = recordingService
-        Task { @MainActor in
-            if let monitor { NSEvent.removeMonitor(monitor) }
-            service?.endRecording()
-        }
-    }
-
-    func start() {
-        guard !isRecording, let service else { return }
-        isRecording = true
-        message = nil
-        window = NSApp.keyWindow
-        recordingService = service
-        service.beginRecording()
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            let keyCode = event.keyCode
-            let flags = event.modifierFlags
-            let isRepeat = event.isARepeat
-            let consumed = MainActor.assumeIsolated {
-                self?.handle(keyCode: keyCode, flags: flags, isRepeat: isRepeat) ?? false
-            }
-            return consumed ? nil : event
-        }
-    }
-
-    func stop() {
-        guard isRecording else { return }
-        isRecording = false
-        window = nil
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
-        recordingService = nil
-        service?.endRecording()
-    }
-
-    /// Stops only when the recorder's own window (or, if unknown, any window) resigns key.
-    func windowResignedKey(_ resigned: NSWindow?) {
-        guard isRecording else { return }
-        if let window, let resigned, resigned !== window { return }
-        stop()
-    }
-
-    private func handle(keyCode: UInt16, flags: NSEvent.ModifierFlags, isRepeat: Bool) -> Bool {
-        guard isRecording, let service else { return false }
-        if isRepeat { return true }
-        let candidate = TalkShortcut(keyCode: keyCode, modifierFlags: flags)
-        if candidate.rejection == .escapeReserved {
-            // Escape is never a talk shortcut; it cancels recording.
-            message = nil
-            stop()
-            return true
-        }
-        do {
-            try service.setShortcut(candidate)
-            message = nil
-            stop()
-        } catch {
-            message = error.message
-        }
-        return true
     }
 }
