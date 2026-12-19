@@ -31,6 +31,15 @@ public struct SessionClock: Sendable {
         return info
     }()
 
+    /// `mach_absolute_time` units in `nanoseconds` (rounded down).
+    static func machUnits(nanoseconds: UInt64) -> UInt64 {
+        let info = timebase
+        guard info.numer != 0 else { return nanoseconds }
+        let (high, low) = nanoseconds.multipliedFullWidth(by: UInt64(info.denom))
+        let (quotient, _) = UInt64(info.numer).dividingFullWidth((high, low))
+        return quotient
+    }
+
     static func nanoseconds(machAbsoluteTime: UInt64) -> UInt64 {
         let info = timebase
         guard info.denom != 0 else { return machAbsoluteTime }

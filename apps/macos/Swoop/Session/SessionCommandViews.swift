@@ -631,7 +631,7 @@ struct SessionConsentCard: View {
                     Text("• Role, label and allowed actions of up to 64 controls in this window. Model interpretation also includes their positions and focus. The text never includes field values, passwords or the window title.")
                         .font(.caption).fixedSize(horizontal: false, vertical: true)
                     if visual || allowImages {
-                        Text("• At most one image of this window per request, only after you approve that exact image. \(WindowImageText.shows) Swoop never captures while a password field is showing or being typed in.")
+                        Text("• At most one image of this window per request, only after you approve that exact image. \(WindowImageText.shows) \(WindowImageText.screenshotChecks)")
                             .font(.caption).fixedSize(horizontal: false, vertical: true)
                     }
                     if prompt.modelFirst, allowImages {
@@ -745,6 +745,23 @@ enum WindowImageText {
     static let goalToggle = "Include a fresh image of this window with each model step"
 
     static let goalSteps = "With model interpretation, every step asks for a new image of this window as it is then, so the model can point at unlabeled icons and areas. Pointing is shown as an outline only; Swoop never clicks at a position from an image."
+
+    /// The separate opt-in to continuous capture, with its idle time.
+    static func continuousToggle(idle: Duration) -> String {
+        "Keep capturing this window between steps (stops \(SessionController.seconds(idle)) after the last one)"
+    }
+
+    /// What is checked before each one-screenshot image.
+    static let screenshotChecks = "Right before each capture Swoop checks that no password field is showing in this window and no password is being typed, and takes nothing if one is."
+
+    static func continuousHint(idle: Duration) -> String {
+        "Off, each step takes one screenshot. On, Swoop records this window while a step needs an image and for \(SessionController.seconds(idle)) after it, and uses only frames taken after that step's privacy checks. You still approve every image."
+    }
+
+    /// Shown beside the continuous capture toggle, before it is turned on.
+    static func continuousLimitation(idle: Duration) -> String {
+        "Privacy checks run for each step, not each frame. For up to \(SessionController.seconds(idle)) after a step the stream keeps receiving this window, including a password field that appears in it. Those frames are dropped on arrival and never sent. While it is on, Swoop checks about four times a second, separately from tracking the window, for a password being typed or a password field in its last read of the window, and stops the stream if it finds one. A busy Mac can delay a check."
+    }
 }
 
 /// Remote help state for this session: the permission currently granted and
@@ -777,6 +794,20 @@ struct RemoteSessionView: View {
                     Text(restriction)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                }
+                if let idle = controller.continuousCaptureIdle, controller.goalImagesEnabled || controller.continuousCapture {
+                    Toggle(WindowImageText.continuousToggle(idle: idle), isOn: Binding(
+                        get: { controller.continuousCapture },
+                        set: { controller.setContinuousCapture($0) }
+                    ))
+                    .font(.caption)
+                    .disabled(!controller.canChangeContinuousCapture)
+                    .help(WindowImageText.continuousHint(idle: idle))
+                    .accessibilityHint(WindowImageText.continuousHint(idle: idle))
+                    Text(WindowImageText.continuousLimitation(idle: idle))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if controller.visualCapture != .available {
                     ScreenRecordingGuidance(permissions: permissions, refresh: refresh)
@@ -835,10 +866,14 @@ struct RemoteSessionView: View {
 struct SessionActivityIndicators: View {
     @ObservedObject var command: CommandSession
     let isCapturing: Bool
+    /// The continuous capture stream is running (a step or its idle time).
+    var continuousCapture = false
 
     var body: some View {
         HStack(spacing: 8) {
-            if isCapturing {
+            if continuousCapture {
+                badge("Continuously capturing this window", systemImage: "record.circle", tint: .purple)
+            } else if isCapturing {
                 badge("Capturing this window", systemImage: "camera.viewfinder", tint: .purple)
             }
             switch command.remotePhase {

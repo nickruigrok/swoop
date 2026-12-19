@@ -70,7 +70,8 @@ struct SessionPanelView: View {
                     Divider()
                     RequestSectionView(model: model)
                     if let command = controller.command {
-                        SessionActivityIndicators(command: command, isCapturing: model.isCapturingImage)
+                        SessionActivityIndicators(command: command, isCapturing: model.isCapturingImage,
+                                                  continuousCapture: controller.continuousCaptureActive)
                         CommandCardsView(controller: controller, command: command, permissions: model.permissionActions,
                                          refresh: { model.refreshPermissions() })
                         CommandStatusView(controller: controller, command: command)

@@ -389,11 +389,11 @@ struct ConnectionInvalidationTests {
         let connections = harness.connections
         await connections.start()
         let connection = try #require(connections.activeConnection)
-        #expect(!SessionController.isSignedIn(connection, connections: connections))
+        #expect(!SessionController.isSignedIn(connection, planAccounts: connections.planAccounts))
         await connections.refreshSelectedPlan()
         #expect(connections.planAccounts[other] == nil)
         #expect(connections.planAccounts[selected]?.isSignedIn == true)
-        #expect(SessionController.isSignedIn(connection, connections: connections))
+        #expect(SessionController.isSignedIn(connection, planAccounts: connections.planAccounts))
         #expect(harness.transport.requests == 0)
     }
 

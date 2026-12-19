@@ -111,8 +111,9 @@ final class SessionPrivacyGuard: Sendable {
         let current = state.withLock { $0 }
         if let refusal = Self.identityRefusal(targetBundleIdentifier, policy: current.policy) { return refusal }
         if secureInputActive() { return .secureInput }
-        guard current.observed else { return .unchecked }
-        return current.secureFieldSeen ? .secureField : nil
+        // Even a partial scan can establish that a password field is present.
+        if current.secureFieldSeen { return .secureField }
+        return current.observed ? nil : .unchecked
     }
 
     /// Replaces the user exclusions atomically: every later check sees them.

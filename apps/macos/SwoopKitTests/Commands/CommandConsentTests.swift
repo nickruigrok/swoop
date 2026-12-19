@@ -187,6 +187,62 @@ struct CommandConsentTests {
         await expectNoConsent(h, assistant, provider)
     }
 
+    @Test("A switch is published before it suspends, and no offer appears until every queued selection landed, even one back to the shown pair")
+    func switchPendingUntilEverySelectionLanded() async throws {
+        let (h, assistant, _) = try harness()
+        await h.start()
+        await selectA(h)
+        let offer = try #require(h.session.remote.consentOffer)
+        try await h.session.grantConsent(offer, allowingImages: false, reviewingText: false)
+        #expect(!h.session.remote.isChangingSelection)
+
+        let toBHeld = assistant.pause(at: "select")
+        let toB = Task { await h.session.selectModel(ScriptedRemote.connection, Self.modelB, signedIn: true) }
+        #expect(await eventually { toBHeld.reached })
+        #expect(h.session.remote.isChangingSelection)
+        #expect(h.session.remote.consentOffer == nil)
+        #expect(h.session.remote.consentsToText, "the old pair's consent is recorded until the switch lands")
+
+        // Back to A while B is queued: `remote` still shows A, so on its own
+        // this would look like a same-pair re-report.
+        let backHeld = assistant.pause(at: "select")
+        let backToA = Task { await selectA(h) }
+        await Task.yield()
+        toBHeld.release()
+        await toB.value
+        #expect(await eventually { backHeld.reached })
+        #expect(h.session.remote.selection == Self.modelB)
+        #expect(!h.session.remote.consentsToText)
+        #expect(h.session.remote.isChangingSelection, "the switch back is still queued")
+        #expect(h.session.remote.consentOffer == nil, "never offered for B while the switch back is queued")
+
+        backHeld.release()
+        await backToA.value
+        await h.session.settle()
+        #expect(!h.session.remote.isChangingSelection)
+        #expect(h.session.remote.selection?.binds(ScriptedRemote.selection()) == true)
+        let next = try #require(h.session.remote.consentOffer)
+        #expect(next.id != offer.id)
+        #expect(!h.session.remote.consentsToText)
+    }
+
+    @Test("A same-pair re-report never shows a switch and keeps the offer")
+    func samePairIsNotASwitch() async throws {
+        let (h, assistant, _) = try harness()
+        await h.start()
+        await selectA(h)
+        let offer = try #require(h.session.remote.consentOffer)
+        let held = assistant.pause(at: "select")
+        let resync = Task { await selectA(h) }
+        #expect(await eventually { held.reached })
+        #expect(!h.session.remote.isChangingSelection)
+        #expect(h.session.remote.consentOffer == offer)
+        held.release()
+        await resync.value
+        #expect(!h.session.remote.isChangingSelection)
+        #expect(h.session.remote.consentOffer == offer)
+    }
+
     @Test("An account change inside the coordinator during the grant is caught atomically")
     func accountChangeDuringGrant() async throws {
         let (h, assistant, provider) = try harness()

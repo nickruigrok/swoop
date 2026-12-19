@@ -296,6 +296,15 @@ public actor ObservationCoordinator {
         return (observation, scope.geometryRevision)
     }
 
+    /// Takes an observation together with the scope it belongs to. Every
+    /// geometry change resets the core's newest frame, so the transform
+    /// describes the observed frame's pixels.
+    public func takeInScope(_ consumer: ObservationConsumer) throws -> (observation: Observation, scope: Scope) {
+        let observation = try take(consumer)
+        guard let scope else { throw CoreError.invalidState }
+        return (observation, scope)
+    }
+
     /// Requeued work does not raise a work signal: the consumer that failed
     /// already knows, and waiting for the next frame or deferral keeps a
     /// consumer whose pixels are gone from spinning on the same frame.

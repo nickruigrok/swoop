@@ -10,14 +10,27 @@ import os
 /// a consumer that reattaches to a static window (which produces no new
 /// complete frames) can claim the same frame again. Damage is tracked by the
 /// core, so dropping intermediate pixels loses nothing.
+///
+/// Each frame can carry the host time it was presented at (see
+/// ``presentationTime(ofClaimed:)``), so a consumer can tell whether its
+/// pixels are newer than a given instant. A consumer that never reuses older
+/// pixels turns retention off between uses (``setRetaining(_:)``).
 public final class LatestFrameStore: @unchecked Sendable {
+    private struct Frame {
+        let sequence: UInt64
+        let buffer: CVPixelBuffer
+        /// `mach_absolute_time` units, nil when the capture had no trustworthy one.
+        let presentationTime: UInt64?
+    }
+
     private struct State {
-        var pending: (sequence: UInt64, buffer: CVPixelBuffer)?
+        var pending: Frame?
         /// The claimed frame. Kept after processing ends while it is the newest frame.
-        var processing: (sequence: UInt64, buffer: CVPixelBuffer)?
+        var processing: Frame?
         /// Whether a consumer is still working on `processing`.
         var processingActive = false
         var superseded: UInt64 = 0
+        var retaining = true
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -25,11 +38,14 @@ public final class LatestFrameStore: @unchecked Sendable {
     public init() {}
 
     /// Called from the capture callback for every complete frame.
-    public func replacePending(sequence: UInt64, buffer: CVPixelBuffer) {
+    /// - Parameter presentationTime: When the frame was presented, in
+    ///   `mach_absolute_time` units; nil when the capture can't vouch for it.
+    ///   While retention is off the buffer is released at once.
+    public func replacePending(sequence: UInt64, buffer: CVPixelBuffer, presentationTime: UInt64? = nil) {
         let previous: (CVPixelBuffer?, CVPixelBuffer?) = lock.withLockUnchecked { state in
             let old = state.pending?.buffer
             if old != nil { state.superseded += 1 }
-            state.pending = (sequence, buffer)
+            state.pending = state.retaining ? Frame(sequence: sequence, buffer: buffer, presentationTime: presentationTime) : nil
             // Finished pixels of an older frame are no longer reusable.
             var idle: CVPixelBuffer?
             if !state.processingActive {
@@ -79,12 +95,40 @@ public final class LatestFrameStore: @unchecked Sendable {
         return claim
     }
 
+    /// The presentation time of frame `sequence` while it is claimed (or
+    /// finished and still retained), nil when it has none or isn't held.
+    public func presentationTime(ofClaimed sequence: UInt64) -> UInt64? {
+        lock.withLockUnchecked { state in
+            guard let processing = state.processing, processing.sequence == sequence else { return nil }
+            return processing.presentationTime
+        }
+    }
+
+    /// Turns retention of new frames on or off. Off, every buffer not being
+    /// processed is released now, and new frames are released as they arrive
+    /// (their samples still reach the core, which tracks their damage).
+    public func setRetaining(_ retaining: Bool) {
+        let released: (Frame?, Frame?) = lock.withLockUnchecked { state in
+            state.retaining = retaining
+            guard !retaining else { return (nil, nil) }
+            let pending = state.pending
+            state.pending = nil
+            var idle: Frame?
+            if !state.processingActive {
+                idle = state.processing
+                state.processing = nil
+            }
+            return (pending, idle)
+        }
+        _ = released
+    }
+
     /// Ends processing. The buffer stays reusable while no newer frame is
-    /// pending; otherwise it is released.
+    /// pending and retention is on; otherwise it is released.
     public func endProcessing() {
         let released: CVPixelBuffer? = lock.withLockUnchecked { state in
             state.processingActive = false
-            guard state.pending != nil else { return nil }
+            guard state.pending != nil || !state.retaining else { return nil }
             let old = state.processing?.buffer
             state.processing = nil
             return old
@@ -102,6 +146,11 @@ public final class LatestFrameStore: @unchecked Sendable {
             return old
         }
         _ = released
+    }
+
+    /// Whether new frames are retained (see ``setRetaining(_:)``).
+    public var isRetaining: Bool {
+        lock.withLockUnchecked { $0.retaining }
     }
 
     /// Number of pixel buffers currently retained by the app (0...2).
