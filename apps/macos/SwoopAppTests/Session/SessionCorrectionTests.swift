@@ -1,3 +1,4 @@
+import Combine
 import CoreGraphics
 import Foundation
 import Testing
@@ -463,6 +464,66 @@ struct SessionCorrectionTests {
         #expect(await goalRemote.bodies.count == 1)
         #expect(g.command.status.reason == .modelDone)
         #expect(!g.controller.canCorrect, "a finished goal is followed up, not corrected")
+    }
+
+    enum CorrectionReentry: String, CaseIterable, Sendable {
+        case stop, newRequest
+    }
+
+    @Test("Stop or a new goal from an observer as a spoken correction begins owns the session: the correction's context is never kept for it",
+          arguments: CorrectionReentry.allCases)
+    func reentrantSpokenCorrection(reentry: CorrectionReentry) async throws {
+        let insertMontreal = sessionProposal("insertUserText", element: "e1", textReference: "literal:Montreal")
+        let (remote, h) = try await goalHarness([.respond(focusFirst), .respond(insertOntario), .respond(insertMontreal)])
+        _ = try await toInsertion(h)
+        h.controller.beginCorrection()
+        try #require(h.command.correction != nil)
+        h.controller.voicePhaseChanged(from: .idle, to: .listening(.holdButton))
+        await h.settle()
+        h.controller.voicePhaseChanged(from: .listening(.holdButton), to: .finalizing(.holdButton))
+        await h.settle()
+        try #require(h.command.status.state == .listening)
+        let newGoal = "Put Montreal in the search field."
+        var armed = false
+        var reentered = false
+        // The first status published for the accepted transcript is the
+        // correction's cleared presentation, before its decision is handled.
+        let observer = h.command.$status.sink { status in
+            MainActor.assumeIsolated {
+                guard armed, !reentered, status.state == .listening, h.command.correction == nil else { return }
+                reentered = true
+                switch reentry {
+                case .stop: h.command.stop()
+                case .newRequest: h.command.submit(newGoal, modelFirst: true)
+                }
+            }
+        }
+        armed = true
+        await h.controller.receive(.transcript(FinalTranscript(text: "Use Quebec.", trigger: .holdButton,
+                                                               recordingNanoseconds: 1, releaseToFinalNanoseconds: 1)))
+        observer.cancel()
+        await h.settle()
+        h.controller.voicePhaseChanged(from: .finalizing(.holdButton), to: .idle)
+        await h.settle()
+        #expect(reentered)
+        #expect(h.command.correction == nil)
+        #expect(h.command.correctedGoal == nil, "the correction's context was never kept for the session the observer took over")
+        let bodies = await remote.bodies
+        switch reentry {
+        case .stop:
+            #expect(h.command.status.state == .inactive)
+            #expect(!h.controller.canCorrect)
+            #expect(bodies.count == 2, "nothing more is sent")
+        case .newRequest:
+            try #require(bodies.count == 3)
+            let sent = try context(bodies[2])
+            #expect(sent["request"] as? String == newGoal)
+            #expect(sent["correction"] == nil, "the newer goal is sent standalone, never with the older correction's context")
+            #expect(!(try instructions(bodies[2]).contains(ProposalSchema.correctionRule)))
+            #expect(h.command.status.engineError == nil)
+            #expect(h.command.approval?.text == "Montreal", "the newer goal runs to its own approval")
+        }
+        #expect(h.accessibility.performed == [.focus])
     }
 }
 
@@ -1503,5 +1564,423 @@ extension SessionCorrectionImageTests {
         #expect(!h.command.remote.consentsToImages)
         #expect(h.command.correction == nil)
         #expect(h.controller.notice == "Window images are off. Model steps send text only. The correction in progress was discarded and nothing was sent for it.")
+    }
+}
+
+// MARK: - Speech for a correction keeps the stopped goal until it is taken up
+
+/// How speech for a correction ended without being taken up.
+enum UnusedCorrectionSpeech: String, CaseIterable, Sendable {
+    case cancelledWhileRecording, cancelledWhileFinalizing, recognitionFailed, pushToTalkCancelled, recordingLimit
+}
+
+/// What the user does after a correction transcript came too late.
+enum AfterLateCorrection: String, CaseIterable, Sendable {
+    case speakAgain, resumeOriginal
+}
+
+extension SessionCorrectionTests {
+    /// The goal taken over at the native boundary of its approved insertion
+    /// (after its verified focus step), so nothing was typed and it is
+    /// resumable, then corrected.
+    private func armedCorrection(_ steps: [ScriptedProvider.Step]) async throws -> (SessionRemoteFixture, SessionHarness) {
+        let (remote, h) = try await goalHarness(steps)
+        let insert = try await toInsertion(h)
+        let input = h.input
+        h.accessibility.beforePerform = { input.physical(.pointerMove, to: SessionHarness.targetPID) }
+        await h.controller.approve(insert)
+        #expect(await eventuallyTrue { h.command.status.state == .interrupted })
+        await h.settle()
+        h.accessibility.beforePerform = nil
+        try #require(h.accessibility.performed == [.focus])
+        try #require(h.command.status.allowsResume)
+        try #require(h.controller.canCorrect)
+        h.controller.beginCorrection()
+        try #require(h.command.correction?.verifiedSteps == 1)
+        try #require(h.command.status.state == .interrupted)
+        return (remote, h)
+    }
+
+    /// Resume continues the original goal: its own request and verified step, no correction.
+    private func expectResumesOriginal(_ h: SessionHarness, _ remote: SessionRemoteFixture) async throws {
+        #expect(h.controller.canResume)
+        await h.controller.resume()
+        await h.settle()
+        let bodies = await remote.bodies
+        try #require(bodies.count == 3)
+        let sent = try context(bodies[2])
+        #expect(sent["request"] as? String == goal)
+        #expect(sent["correction"] == nil, "nothing of the unused correction is carried")
+        #expect((sent["prior_outcomes"] as? [String])?.count == 1, "the verified focus step is kept")
+        #expect(!String(decoding: bodies[2], as: UTF8.self).contains("Quebec"))
+        #expect(h.command.correctedGoal == nil)
+        #expect(h.command.approval?.text == "Ontario")
+        #expect(h.accessibility.performed == [.focus])
+    }
+
+    @Test("Speech for a correction that is never taken up keeps the stopped goal: Cancel Correction, then Resume continues it",
+          arguments: UnusedCorrectionSpeech.allCases)
+    func unusedCorrectionSpeechKeepsTheGoal(end: UnusedCorrectionSpeech) async throws {
+        let (remote, h) = try await armedCorrection([.respond(focusFirst), .respond(insertOntario), .respond(insertOntario)])
+        let stage: CorrectionPressStage = end == .cancelledWhileFinalizing ? .finalizing : .recording
+        _ = beginPress(h.controller, to: stage)
+        await h.settle()
+        try #require(h.command.status.state == .listening)
+        #expect(!h.controller.canResume, "nothing is resumed while the correction is spoken")
+        let phase: PushToTalkPhase = stage == .finalizing ? .finalizing(.holdButton) : .listening(.holdButton)
+        switch end {
+        case .cancelledWhileRecording, .cancelledWhileFinalizing:
+            h.controller.cancelCorrection()
+        case .recognitionFailed:
+            await h.controller.receive(.failed(.startFailed))
+            h.controller.voicePhaseChanged(from: phase, to: .idle)
+        case .pushToTalkCancelled:
+            await h.controller.receive(.cancelled(.user))
+            h.controller.voicePhaseChanged(from: phase, to: .idle)
+        case .recordingLimit:
+            h.clock.advance(by: 30_000_000_000)
+            await h.settle()
+            #expect(h.command.status.reason == .voiceFailed)
+            h.controller.voicePhaseChanged(from: phase, to: .idle)
+        }
+        await h.settle()
+        #expect(h.command.status.state == .interrupted, "\(end)")
+        #expect(h.command.status.allowsResume, "\(end)")
+        #expect(h.command.status.verifiedSteps == 1)
+        if end == .cancelledWhileRecording || end == .cancelledWhileFinalizing {
+            #expect(h.command.correction == nil)
+        } else {
+            #expect(h.command.correction?.goal == goal, "the correction stays armed")
+            #expect(h.command.requestScope.isCorrection)
+            #expect(!h.controller.canResume, "Resume is not offered over a correction")
+            h.controller.cancelCorrection()
+            await h.settle()
+        }
+        #expect(await remote.bodies.count == 2, "nothing is sent for the unused speech")
+        try await expectResumesOriginal(h, remote)
+    }
+
+    @Test("A correction spoken again after a recognition failure replaces the stopped goal; Resume then continues the correction")
+    func correctionRetriedAfterFailure() async throws {
+        let (remote, h) = try await armedCorrection([.respond(focusFirst), .respond(insertOntario), .respond(insertQuebec),
+                                                     .respond(insertQuebec)])
+        _ = beginPress(h.controller, to: .recording)
+        await h.settle()
+        await h.controller.receive(.failed(.startFailed))
+        h.controller.voicePhaseChanged(from: .listening(.holdButton), to: .idle)
+        await h.settle()
+        try #require(h.command.correction != nil)
+
+        let correction = "Use Quebec."
+        await request(correction, h, .spoken)
+        await h.settle()
+        #expect(h.command.correction == nil, "consumed by the transcript")
+        #expect(h.command.correctedGoal?.goal == goal)
+        var bodies = await remote.bodies
+        try #require(bodies.count == 3)
+        var sent = try context(bodies[2])
+        #expect(sent["request"] as? String == correction)
+        var carried = try #require(sent["correction"] as? [String: Any])
+        #expect(carried["earlier_goals"] as? [String] == [goal])
+        #expect((carried["verified_progress"] as? [String])?.count == 1)
+        #expect(carried["last_step_uncertain"] as? Bool == false)
+        let insert = try #require(h.command.approval)
+        #expect(insert.text == "Quebec")
+
+        // The original goal was replaced: Resume continues the correction.
+        let input = h.input
+        h.accessibility.beforePerform = { input.physical(.pointerMove, to: SessionHarness.targetPID) }
+        await h.controller.approve(insert)
+        #expect(await eventuallyTrue { h.command.status.state == .interrupted })
+        await h.settle()
+        h.accessibility.beforePerform = nil
+        try #require(h.controller.canResume)
+        await h.controller.resume()
+        await h.settle()
+        bodies = await remote.bodies
+        try #require(bodies.count == 4)
+        sent = try context(bodies[3])
+        #expect(sent["request"] as? String == correction)
+        carried = try #require(sent["correction"] as? [String: Any])
+        #expect(carried["earlier_goals"] as? [String] == [goal])
+        #expect(h.command.approval?.text == "Quebec")
+        #expect(h.accessibility.performed == [.focus])
+    }
+
+    @Test("A correction transcript arriving at the finalization deadline is never taken up: the stopped goal, its correction context and Resume stay as they were",
+          arguments: AfterLateCorrection.allCases)
+    func lateCorrectionTranscript(next: AfterLateCorrection) async throws {
+        let answer: ScriptedProvider.Step = next == .speakAgain ? .respond(insertQuebec) : .respond(insertOntario)
+        let (remote, h) = try await armedCorrection([.respond(focusFirst), .respond(insertOntario), answer])
+        let armed = try #require(h.command.correction)
+        _ = beginPress(h.controller, to: .finalizing)
+        await h.settle()
+        try #require(h.command.status.state == .listening)
+        // The window closes while the transcript is handed over; it is
+        // submitted at that very instant, before the session's timer runs.
+        h.clock.advance(by: 5_000_000_000)
+        h.command.submitTranscript("Use Quebec.", modelFirst: true)
+        #expect(h.command.status.reason == .voiceFailed)
+        #expect(h.command.status.state == .interrupted)
+        #expect(h.command.status.allowsResume, "the stopped goal is still resumable")
+        #expect(h.command.status.verifiedSteps == 1)
+        #expect(h.command.correction == armed, "the correction is still armed, as disclosed")
+        #expect(h.command.requestScope.isCorrection)
+        #expect(h.command.correctedGoal == nil)
+        h.controller.voicePhaseChanged(from: .finalizing(.holdButton), to: .idle)
+        await h.settle()
+        #expect(h.command.status.state == .interrupted)
+        #expect(await remote.bodies.count == 2, "nothing was sent")
+
+        switch next {
+        case .speakAgain:
+            await request("Use Quebec.", h, .spoken)
+            await h.settle()
+            let bodies = await remote.bodies
+            try #require(bodies.count == 3)
+            let carried = try #require(try context(bodies[2])["correction"] as? [String: Any])
+            #expect(carried["earlier_goals"] as? [String] == [goal], "the goal is carried as before")
+            #expect((carried["verified_progress"] as? [String])?.count == 1, "and its verified step")
+            #expect(h.command.correctedGoal?.goal == goal)
+            #expect(h.command.approval?.text == "Quebec")
+        case .resumeOriginal:
+            h.controller.cancelCorrection()
+            await h.settle()
+            try await expectResumesOriginal(h, remote)
+        }
+    }
+
+    @Test("A late correction transcript keeps an uncertain last step: the correction still says so when it is spoken again")
+    func lateCorrectionTranscriptKeepsUncertainty() async throws {
+        let (remote, h) = try await goalHarness([.respond(focusFirst), .respond(insertQuebec)])
+        let latch = SessionLatch()
+        h.accessibility.afterPerform = { await latch.wait() }
+        await h.controller.approve(try #require(h.command.approval))
+        #expect(await eventuallyTrue { latch.isReached })
+        h.controller.beginCorrection()
+        try #require(h.command.correction != nil)
+        _ = beginPress(h.controller, to: .recording)
+        latch.release()
+        await h.settle()
+        h.accessibility.afterPerform = nil
+        try #require(h.command.status.state == .listening)
+        #expect(h.command.status.effectUncertain)
+        #expect(h.command.correction?.lastStepUncertain == true)
+        h.controller.voicePhaseChanged(from: .listening(.holdButton), to: .finalizing(.holdButton))
+        await h.settle()
+
+        h.clock.advance(by: 5_000_000_000)
+        h.command.submitTranscript("Use Quebec.", modelFirst: true)
+        #expect(h.command.status.reason == .voiceFailed)
+        #expect(h.command.status.state == .ready, "a submitted step is never kept")
+        #expect(!h.command.status.allowsResume)
+        #expect(h.command.status.effectUncertain, "the uncertain step stays visible")
+        #expect(h.command.correction?.lastStepUncertain == true, "the correction is still armed, uncertain")
+        h.controller.voicePhaseChanged(from: .finalizing(.holdButton), to: .idle)
+        await h.settle()
+        #expect(await remote.bodies.count == 1)
+
+        await request("Use Quebec.", h, .spoken)
+        await h.settle()
+        let bodies = await remote.bodies
+        try #require(bodies.count == 2)
+        let carried = try #require(try context(bodies[1])["correction"] as? [String: Any])
+        #expect(carried["earlier_goals"] as? [String] == [goal])
+        #expect((carried["verified_progress"] as? [String])?.isEmpty == true)
+        #expect(carried["last_step_uncertain"] as? Bool == true)
+        #expect(h.command.correctedGoal?.lastStepUncertain == true)
+    }
+
+    @Test("Superseded work is never kept for a correction's speech, and a late transcript does not revive it")
+    func supersededGoalIsNotKept() async throws {
+        let (remote, h) = try await armedCorrection([.respond(focusFirst), .respond(insertOntario), .respond(insertOntario)])
+        h.command.supersedeRequest()
+        #expect(!h.command.status.allowsResume)
+        _ = beginPress(h.controller, to: .finalizing)
+        await h.settle()
+        try #require(h.command.status.state == .listening)
+        h.clock.advance(by: 5_000_000_000)
+        h.command.submitTranscript("Use Quebec.", modelFirst: true)
+        #expect(h.command.status.reason == .voiceFailed)
+        #expect(h.command.status.state == .ready)
+        #expect(!h.command.status.canResume)
+        #expect(h.command.correction != nil)
+        h.controller.voicePhaseChanged(from: .finalizing(.holdButton), to: .idle)
+        h.controller.cancelCorrection()
+        await h.settle()
+        #expect(!h.controller.canResume)
+        h.command.resume()
+        await h.settle()
+        #expect(await remote.bodies.count == 2, "nothing is resumed or sent")
+        #expect(h.accessibility.performed == [.focus])
+    }
+
+    @Test("Losing scope while a correction is spoken leaves the stopped goal exactly as losing it without speech does",
+          arguments: SpokenLoss.allCases)
+    func scopeLossWhileSpeakingMatchesInterrupted(loss: SpokenLoss) async throws {
+        var outcomes: [(state: CommandState, resumable: Bool)] = []
+        for speaking in [false, true] {
+            let (remote, h) = try await armedCorrection([.respond(focusFirst), .respond(insertOntario), .respond(insertOntario)])
+            if speaking {
+                _ = beginPress(h.controller, to: .recording)
+                await h.settle()
+                try #require(h.command.status.state == .listening)
+            }
+            await lose(loss, h, remote)
+            if speaking {
+                h.controller.voicePhaseChanged(from: .listening(.holdButton), to: .idle)
+                await h.settle()
+            }
+            #expect(h.command.correction == nil, "\(loss) speaking: \(speaking)")
+            #expect(h.command.status.state != .listening)
+            outcomes.append((h.command.status.state, h.command.status.allowsResume))
+            #expect(await remote.bodies.count == 2, "nothing is sent")
+        }
+        #expect(outcomes[0].state == outcomes[1].state, "\(loss)")
+        #expect(outcomes[0].resumable == outcomes[1].resumable, "\(loss)")
+        if loss != .actFallsBackToGuide {
+            #expect(!outcomes[1].resumable, "\(loss) invalidates the stopped goal")
+        }
+    }
+
+    @Test("Window images can't be turned on while a correction of a corrected task is spoken: the task keeps its chain")
+    func widenWhileSpeakingCorrectionOfCorrectedTask() async throws {
+        let latch = SessionLatch()
+        let (remote, h) = try await interruptedCorrectedDispatch(submitted: false, latch, after: [.respond(focusFirst)])
+        latch.release()
+        await h.settle()
+        h.accessibility.afterPerform = nil
+        try #require(h.controller.canResume)
+        h.controller.beginCorrection()
+        try #require(h.command.correction != nil)
+        _ = beginPress(h.controller, to: .recording)
+        await h.settle()
+        try #require(h.command.status.state == .listening)
+
+        #expect(try await widen(h) == .requestInFlight)
+        #expect(!h.command.remote.consentsToImages)
+        #expect(h.command.correction != nil)
+        #expect(h.command.correctedGoal?.goal == goal, "the correction context is kept")
+
+        h.controller.cancelCorrection()
+        await h.settle()
+        try #require(h.controller.canResume)
+        await h.controller.resume()
+        await h.settle()
+        let bodies = await remote.bodies
+        try #require(bodies.count == 3)
+        #expect(try context(bodies[2])["request"] as? String == "Use Quebec.")
+        let carried = try #require(try context(bodies[2])["correction"] as? [String: Any])
+        #expect(carried["earlier_goals"] as? [String] == [goal], "Resume keeps the correction context")
+    }
+}
+
+/// Where an observer re-enters the command session.
+enum ReentryChannel: String, CaseIterable, Sendable {
+    /// `onDecision`, as the controller reads each decision.
+    case decision
+    /// `$status`, as the app ends a session from its status.
+    case status
+}
+
+/// Runs `body` once, re-entrantly, when `channel` first delivers `reason`.
+@MainActor
+private final class Reentry {
+    private(set) var fired = false
+    private let command: CommandSession
+    private let previous: (@MainActor (CommandDecision) -> Void)?
+    private var subscription: AnyCancellable?
+
+    init(_ channel: ReentryChannel, _ command: CommandSession, on reason: CommandReason,
+         _ body: @escaping @MainActor () -> Void) {
+        self.command = command
+        previous = command.onDecision
+        switch channel {
+        case .decision:
+            command.onDecision = { [previous] decision in
+                previous?(decision)
+                MainActor.assumeIsolated { self.fire(decision.reason == reason, body) }
+            }
+        case .status:
+            subscription = command.$status.sink { status in
+                MainActor.assumeIsolated { self.fire(status.reason == reason, body) }
+            }
+        }
+    }
+
+    private func fire(_ matches: Bool, _ body: () -> Void) {
+        guard matches, !fired else { return }
+        fired = true
+        body()
+    }
+
+    func end() {
+        subscription?.cancel()
+        command.onDecision = previous
+    }
+}
+
+extension SessionCorrectionTests {
+    @Test("Stop from an observer of a late correction transcript ends the session: the stopped task, its correction and Resume are never put back",
+          arguments: ReentryChannel.allCases)
+    func reentrantStopOnLateCorrectionTranscript(channel: ReentryChannel) async throws {
+        // A corrected task, stopped at its approval and corrected again.
+        let (remote, h) = try await armedCorrection([.respond(focusFirst), .respond(insertOntario), .respond(insertQuebec)])
+        await request("Use Quebec.", h, .typed)
+        await h.settle()
+        try #require(h.command.correctedGoal?.goal == goal)
+        try #require(h.command.approval?.text == "Quebec")
+        h.controller.beginCorrection()
+        try #require(h.command.correction != nil)
+        var dropped: [Bool] = []
+        h.command.onCorrectionDropped = { dropped.append($0) }
+        _ = beginPress(h.controller, to: .finalizing)
+        await h.settle()
+        try #require(h.command.status.state == .listening)
+        h.clock.advance(by: 5_000_000_000)
+        let reentry = Reentry(channel, h.command, on: .voiceFailed) { h.command.stop() }
+        h.command.submitTranscript("Use Quebec.", modelFirst: true)
+        reentry.end()
+        #expect(reentry.fired, "the late transcript was refused while the observer watched")
+        #expect(h.command.status.state == .inactive, "Stop is never overwritten by the refused transcript")
+        #expect(h.command.status.reason == .stopped)
+        #expect(!h.command.status.canResume)
+        #expect(h.command.correction == nil, "the correction ended with the session")
+        #expect(h.command.correctedGoal == nil)
+        #expect(!h.command.requestScope.isCorrection)
+        #expect(!h.command.canCorrect)
+        #expect(h.command.target == nil)
+        #expect(dropped.count <= 1, "the correction is dropped once, by Stop, never re-armed and dropped again")
+        h.controller.voicePhaseChanged(from: .finalizing(.holdButton), to: .idle)
+        await h.settle()
+        #expect(h.command.status.state == .inactive)
+        #expect(!h.controller.canResume)
+        h.command.resume()
+        await h.settle()
+        #expect(await remote.bodies.count == 3, "nothing is resumed or sent")
+        #expect(h.accessibility.performed == [.focus])
+    }
+
+    @Test("A correction transcript the engine refuses is never taken up: the stopped goal, its correction and Resume stay as they were")
+    func refusedCorrectionTranscript() async throws {
+        let (remote, h) = try await armedCorrection([.respond(focusFirst), .respond(insertOntario), .respond(insertOntario)])
+        let armed = try #require(h.command.correction)
+        _ = beginPress(h.controller, to: .finalizing)
+        await h.settle()
+        try #require(h.command.status.state == .listening)
+        h.command.submitTranscript("Use \u{202E}Quebec.", modelFirst: true)
+        #expect(h.command.status.reason == .controlCharacter)
+        #expect(h.command.status.state == .interrupted)
+        #expect(h.command.status.allowsResume, "the stopped goal is still resumable")
+        #expect(h.command.status.verifiedSteps == 1)
+        #expect(h.command.correction == armed, "the correction is still armed, as disclosed")
+        #expect(h.command.requestScope.isCorrection)
+        #expect(h.command.correctedGoal == nil)
+        h.controller.voicePhaseChanged(from: .finalizing(.holdButton), to: .idle)
+        await h.settle()
+        #expect(await remote.bodies.count == 2, "nothing was sent")
+        h.controller.cancelCorrection()
+        await h.settle()
+        try await expectResumesOriginal(h, remote)
     }
 }

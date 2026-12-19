@@ -6602,3 +6602,460 @@ fn press_policy_is_shared_and_always_approved() {
     }
     assert!(!ActionKind::Press.supported_by(Role::Button, Actions::FOCUS));
 }
+
+// ----- Listening for a correction of an interrupted task ----------------------------
+
+const CORRECTED: &str = "open the second tab";
+
+/// A model goal interrupted while resolving: resumable, nothing dispatched.
+fn interrupted_goal(h: &mut Harness) -> Decision {
+    let q = h.goal(CORRECTED);
+    assert_eq!(q.effect, Effect::QueryElements);
+    let d = h.s.escape(h.tick(MS)).unwrap();
+    assert_eq!(
+        (d.effect, d.state, d.flags & flags::RESUMABLE),
+        (Effect::Interrupted, State::Interrupted, flags::RESUMABLE)
+    );
+    d
+}
+
+/// Listening that keeps the interrupted task; every decision says so.
+fn listen_keeping(h: &mut Harness) -> Decision {
+    let d = h.s.begin_listening_keeping_task(h.tick(MS)).unwrap();
+    assert_eq!(
+        (d.effect, d.reason, d.state, d.cleanup),
+        (
+            Effect::None,
+            Reason::ListeningStarted,
+            State::Listening,
+            cleanup::HIDE_HIGHLIGHT
+        )
+    );
+    assert_eq!(d.flags, flags::RESUMABLE, "the task is kept");
+    assert_eq!(d.deadline_ns, Some(h.now() + 30 * S), "the recording limit");
+    d
+}
+
+/// The draft ended and the kept task is Interrupted again, resumable.
+fn assert_returned(d: &Decision, reason: Reason) {
+    assert_eq!(
+        (d.effect, d.reason, d.state, d.flags, d.cleanup),
+        (
+            Effect::None,
+            reason,
+            State::Interrupted,
+            flags::RESUMABLE,
+            cleanup::CANCEL_AUDIO
+        )
+    );
+}
+
+/// Resume resolves `goal` afresh, with nothing observed before.
+fn assert_resumes(h: &mut Harness, goal: &str) {
+    let q = h.s.resume(h.tick(MS)).unwrap();
+    assert_eq!(
+        (q.effect, q.reason, q.state),
+        (Effect::QueryElements, Reason::Resumed, State::Resolving)
+    );
+    let p = h.elements(&q, Some(ROW));
+    assert_eq!(p.effect, Effect::PreparePayload);
+    assert_eq!(h.s.text_for(p.request_id), Some(goal));
+}
+
+#[test]
+fn a_correction_draft_cancelled_or_failed_returns_to_the_resumable_task() {
+    type End = fn(&mut CommandSession, u64) -> Result<Decision, CommandError>;
+    let ends: [(&str, End, Reason); 3] = [
+        (
+            "cancel",
+            CommandSession::cancel_listening,
+            Reason::ListeningCancelled,
+        ),
+        ("escape", CommandSession::escape, Reason::ListeningCancelled),
+        (
+            "failure",
+            CommandSession::listening_failed,
+            Reason::VoiceFailed,
+        ),
+    ];
+    for (name, end, reason) in ends {
+        for released in [false, true] {
+            let mut h = remote_harness(true, false);
+            let interrupted = interrupted_goal(&mut h);
+            listen_keeping(&mut h);
+            if released {
+                let d = h.s.release_listening(h.tick(MS)).unwrap();
+                assert_eq!((d.state, d.flags), (State::Listening, flags::RESUMABLE));
+            }
+            let now = h.tick(MS);
+            let d = end(&mut h.s, now).unwrap();
+            assert_returned(&d, reason);
+            assert_eq!(d.generation, interrupted.generation, "{name}");
+            assert_eq!(
+                d.deadline_ns,
+                Some(h.now() + CommandConfig::default().idle_timeout_ns),
+                "{name}: Interrupted times out as before"
+            );
+            // The ended draft takes no transcript, and ending it again changes nothing.
+            assert!(
+                h.s.submit_goal("open the first tab", RequestSource::Voice, h.tick(MS))
+                    .is_err(),
+                "{name}"
+            );
+            let again = h.s.cancel_listening(h.tick(MS)).unwrap();
+            assert_eq!(
+                (again.reason, again.state),
+                (Reason::None, State::Interrupted)
+            );
+            assert_resumes(&mut h, CORRECTED);
+            assert_eq!(h.performs, 0);
+        }
+    }
+}
+
+#[test]
+fn a_failed_correction_can_be_spoken_again_or_cancelled_and_the_task_still_resumes() {
+    let mut h = remote_harness(true, false);
+    interrupted_goal(&mut h);
+    listen_keeping(&mut h);
+    let d = h.s.listening_failed(h.tick(MS)).unwrap();
+    assert_returned(&d, Reason::VoiceFailed);
+    // A second attempt keeps the same task, then is cancelled too.
+    listen_keeping(&mut h);
+    let d = h.s.cancel_listening(h.tick(MS)).unwrap();
+    assert_returned(&d, Reason::ListeningCancelled);
+    assert_resumes(&mut h, CORRECTED);
+}
+
+#[test]
+fn correction_deadlines_return_to_the_resumable_task() {
+    let config = CommandConfig::default();
+    // Held past the recording limit.
+    let mut h = remote_harness(true, false);
+    interrupted_goal(&mut h);
+    let l = listen_keeping(&mut h);
+    let limit = l.deadline_ns.unwrap();
+    h.set_now(limit - 1);
+    assert_eq!(h.s.poll(limit - 1).unwrap().state, State::Listening);
+    h.set_now(limit);
+    let d = h.s.poll(limit).unwrap();
+    assert_returned(&d, Reason::VoiceFailed);
+    assert_resumes(&mut h, CORRECTED);
+
+    // Released, then a transcript arriving exactly at the finalization
+    // deadline is too late: it is never taken up and the task is kept.
+    let mut h = remote_harness(true, false);
+    interrupted_goal(&mut h);
+    listen_keeping(&mut h);
+    let release = h.tick(MS);
+    h.s.release_listening(release).unwrap();
+    let late = release + config.voice_finalization_ns;
+    h.set_now(late);
+    let d =
+        h.s.submit_goal("open the first tab", RequestSource::Voice, late)
+            .unwrap();
+    assert_returned(&d, Reason::VoiceFailed);
+    assert_resumes(&mut h, CORRECTED);
+
+    // A deadline reached during a settings change applies first, the same way.
+    let mut h = remote_harness(true, false);
+    interrupted_goal(&mut h);
+    let l = listen_keeping(&mut h);
+    let limit = l.deadline_ns.unwrap();
+    h.set_now(limit);
+    let d = h.s.set_capabilities(caps_all(), limit).unwrap();
+    assert_returned(&d, Reason::VoiceFailed);
+    assert_resumes(&mut h, CORRECTED);
+}
+
+#[test]
+fn consent_at_the_voice_deadline_reports_resume_only_for_retained_work() {
+    for text in [true, false] {
+        let mut h = remote_harness(true, false);
+        interrupted_goal(&mut h);
+        let deadline = listen_keeping(&mut h).deadline_ns.unwrap();
+        h.set_now(deadline);
+        let consent = Consent {
+            text,
+            images: false,
+        };
+        let d =
+            h.s.set_consent(CONNECTION, MODEL, consent, deadline)
+                .unwrap();
+        assert_eq!(d.reason, Reason::ConsentChanged);
+        assert_ne!(d.cleanup & cleanup::CANCEL_AUDIO, 0);
+        if text {
+            assert_eq!(d.state, State::Interrupted);
+            assert_ne!(d.flags & flags::RESUMABLE, 0);
+            assert_resumes(&mut h, CORRECTED);
+        } else {
+            assert_eq!(d.state, State::Ready);
+            assert_kept_task_dropped(&mut h, &d, "consent revoked at deadline");
+        }
+    }
+}
+
+#[test]
+fn an_accepted_correction_replaces_the_kept_task() {
+    let mut h = remote_harness(true, false);
+    let interrupted = interrupted_goal(&mut h);
+    listen_keeping(&mut h);
+    h.s.release_listening(h.tick(MS)).unwrap();
+    let correction = "open the first tab instead";
+    let query =
+        h.s.submit_goal(correction, RequestSource::Voice, h.tick(MS))
+            .unwrap();
+    assert_eq!(
+        (query.effect, query.state, query.flags),
+        (Effect::QueryElements, State::Resolving, 0)
+    );
+    assert!(query.generation > interrupted.generation);
+    let payload = h.elements(&query, Some(ROW));
+    assert_eq!(h.s.text_for(payload.request_id), Some(correction));
+    // Interrupting the correction resumes the correction, never the original.
+    h.s.escape(h.tick(MS)).unwrap();
+    assert_resumes(&mut h, correction);
+
+    // The local grammar path commits the same way.
+    let mut h = remote_harness(true, false);
+    interrupted_goal(&mut h);
+    listen_keeping(&mut h);
+    let d =
+        h.s.submit_request("focus search", RequestSource::Voice, h.tick(MS))
+            .unwrap();
+    assert_eq!(
+        (d.effect, d.intent),
+        (Effect::QueryElements, IntentKind::FocusSearch)
+    );
+    h.s.escape(h.tick(MS)).unwrap();
+    let resumed = h.s.resume(h.tick(MS)).unwrap();
+    assert_eq!(resumed.intent, IntentKind::FocusSearch);
+}
+
+#[test]
+fn a_rejected_correction_transcript_returns_to_the_resumable_task() {
+    for (text, reason) in [
+        (" \t ", Reason::EmptyRequest),
+        ("open\nmail", Reason::ControlCharacter),
+    ] {
+        let mut h = remote_harness(true, false);
+        interrupted_goal(&mut h);
+        listen_keeping(&mut h);
+        let d =
+            h.s.submit_goal(text, RequestSource::Voice, h.tick(MS))
+                .unwrap();
+        assert_eq!(
+            (d.effect, d.reason, d.state, d.flags, d.cleanup),
+            (
+                Effect::Clarify,
+                reason,
+                State::Interrupted,
+                flags::RESUMABLE,
+                cleanup::HIDE_HIGHLIGHT
+            ),
+            "{text:?}"
+        );
+        assert_resumes(&mut h, CORRECTED);
+    }
+    // A typed rejection still discards the interrupted task, as before.
+    let mut h = remote_harness(true, false);
+    interrupted_goal(&mut h);
+    let d = h.goal(" ");
+    assert_eq!((d.state, d.flags), (State::Ready, 0));
+    assert!(h.s.resume(h.tick(MS)).is_err());
+}
+
+#[test]
+fn ordinary_listening_still_discards_the_interrupted_task() {
+    let mut h = remote_harness(true, false);
+    interrupted_goal(&mut h);
+    let d = h.s.begin_listening(h.tick(MS)).unwrap();
+    assert_eq!((d.state, d.flags), (State::Listening, 0));
+    let d = h.s.cancel_listening(h.tick(MS)).unwrap();
+    assert_eq!(
+        (d.reason, d.state, d.flags, d.cleanup),
+        (
+            Reason::ListeningCancelled,
+            State::Ready,
+            0,
+            cleanup::CANCEL_AUDIO
+        )
+    );
+    assert!(h.s.resume(h.tick(MS)).is_err());
+}
+
+#[test]
+fn only_a_resumable_interruption_is_kept() {
+    // Submitted before the takeover was seen: the effect is uncertain.
+    let mut h = Harness::act();
+    let d = h.ask("focus search", None);
+    let p = h.authorize(&d, facts(SEARCH, 11, None));
+    h.click_target();
+    let d =
+        h.s.report_dispatch(p.action_id, DispatchOutcome::Submitted, h.tick(MS))
+            .unwrap();
+    assert_eq!(
+        (d.state, d.flags & flags::RESUMABLE),
+        (State::Interrupted, 0)
+    );
+    let d = h.s.begin_listening_keeping_task(h.tick(MS)).unwrap();
+    assert_eq!((d.state, d.flags), (State::Listening, 0), "nothing is kept");
+    for end in [
+        CommandSession::cancel_listening as fn(&mut CommandSession, u64) -> _,
+        CommandSession::listening_failed,
+    ] {
+        let now = h.tick(MS);
+        let d = end(&mut h.s, now).unwrap();
+        assert_eq!((d.state, d.flags), (State::Ready, 0));
+        assert!(h.s.resume(h.tick(MS)).is_err(), "never resurrected");
+        h.s.begin_listening_keeping_task(h.tick(MS)).unwrap();
+    }
+
+    // An outstanding dispatch refuses listening altogether, as before.
+    let mut h = Harness::act();
+    let d = h.ask("focus search", None);
+    h.authorize(&d, facts(SEARCH, 11, None));
+    h.click_target();
+    assert!(matches!(
+        h.s.begin_listening_keeping_task(h.tick(MS)),
+        Err(CommandError::InvalidState(_))
+    ));
+
+    // Without an interruption it is ordinary listening.
+    let mut h = Harness::new();
+    let d = h.s.begin_listening_keeping_task(h.tick(MS)).unwrap();
+    assert_eq!((d.state, d.flags), (State::Listening, 0));
+    let d = h.s.cancel_listening(h.tick(MS)).unwrap();
+    assert_eq!((d.state, d.flags), (State::Ready, 0));
+}
+
+/// The draft went on without the task: ending it leaves nothing to resume.
+fn assert_kept_task_dropped(h: &mut Harness, d: &Decision, context: &str) {
+    assert_eq!(d.flags & flags::RESUMABLE, 0, "{context}");
+    if d.state == State::Listening {
+        assert_eq!(
+            d.cleanup & cleanup::CANCEL_AUDIO,
+            0,
+            "{context}: the draft goes on"
+        );
+        let d = h.s.cancel_listening(h.tick(MS)).unwrap();
+        assert_eq!((d.state, d.flags), (State::Ready, 0), "{context}");
+    }
+    assert!(h.s.resume(h.tick(MS)).is_err(), "{context}");
+}
+
+#[test]
+fn scope_changes_end_a_kept_task_as_they_end_an_interrupted_one() {
+    let kept = || {
+        let mut h = remote_harness(true, false);
+        interrupted_goal(&mut h);
+        listen_keeping(&mut h);
+        h
+    };
+    // A mode change ends the task and the draft.
+    let mut h = kept();
+    let d = h.s.set_mode(Mode::Guide, h.tick(MS)).unwrap();
+    assert_eq!(
+        (d.reason, d.state, d.cleanup & cleanup::CANCEL_AUDIO),
+        (Reason::ModeChanged, State::Ready, cleanup::CANCEL_AUDIO)
+    );
+    assert_kept_task_dropped(&mut h, &d, "mode");
+
+    // Another model: the task ends, the draft goes on.
+    let mut h = kept();
+    let other = RemoteSelection {
+        model_id: MODEL + 1,
+        ..remote(false)
+    };
+    let d = h.s.set_remote(other, h.tick(MS)).unwrap();
+    assert_eq!(
+        (d.reason, d.state, d.mode),
+        (Reason::ProviderChanged, State::Listening, Mode::Guide)
+    );
+    assert_kept_task_dropped(&mut h, &d, "provider");
+
+    // Consent withdrawn.
+    let mut h = kept();
+    let d =
+        h.s.set_consent(CONNECTION, MODEL, Consent::default(), h.tick(MS))
+            .unwrap();
+    assert_eq!(
+        (d.effect, d.reason, d.state),
+        (Effect::None, Reason::ConsentChanged, State::Listening)
+    );
+    assert_ne!(d.cleanup & cleanup::DISCARD_PAYLOAD, 0);
+    assert_kept_task_dropped(&mut h, &d, "consent");
+
+    // Credentials lost.
+    let mut h = kept();
+    let caps = caps_all().with(Capability::CredentialStorage, CapabilityStatus::Denied);
+    let d = h.s.set_capabilities(caps, h.tick(MS)).unwrap();
+    assert_eq!(
+        (d.effect, d.reason, d.state, d.capability),
+        (
+            Effect::None,
+            Reason::RemoteUnavailable,
+            State::Listening,
+            Some(Capability::CredentialStorage)
+        )
+    );
+    assert_kept_task_dropped(&mut h, &d, "credentials");
+
+    // Losing credentials ends the task even when another loss also ends the draft.
+    for lost in [Capability::LocalTranscription, Capability::FocusTracking] {
+        let mut h = kept();
+        let caps = caps_all()
+            .with(Capability::CredentialStorage, CapabilityStatus::Denied)
+            .with(lost, CapabilityStatus::Denied);
+        let d = h.s.set_capabilities(caps, h.tick(MS)).unwrap();
+        assert_eq!(d.state, State::Ready, "{lost:?}");
+        assert_eq!(d.reason, Reason::RemoteUnavailable);
+        assert_eq!(d.capability, Some(Capability::CredentialStorage));
+        assert_ne!(d.cleanup & cleanup::CANCEL_AUDIO, 0);
+        assert_ne!(d.cleanup & cleanup::DISCARD_PAYLOAD, 0);
+        assert_kept_task_dropped(&mut h, &d, "combined loss");
+    }
+
+    // The window lost, or Stop: the session ends.
+    let mut h = kept();
+    let caps = caps_all().with(Capability::TargetSelection, CapabilityStatus::Denied);
+    let d = h.s.set_capabilities(caps, h.tick(MS)).unwrap();
+    assert_eq!(
+        (d.effect, d.state, d.flags),
+        (Effect::Ended, State::Inactive, 0)
+    );
+    let mut h = kept();
+    let d = h.s.stop(h.tick(MS));
+    assert_eq!(
+        (d.effect, d.state, d.flags),
+        (Effect::Ended, State::Inactive, 0)
+    );
+
+    // Losing transcription ends only the draft; the task is kept as in Interrupted.
+    let mut h = kept();
+    let caps = caps_all().with(Capability::LocalTranscription, CapabilityStatus::Denied);
+    let d = h.s.set_capabilities(caps, h.tick(MS)).unwrap();
+    assert_eq!(
+        (d.reason, d.state, d.flags, d.capability),
+        (
+            Reason::CapabilityLost,
+            State::Interrupted,
+            flags::RESUMABLE,
+            Some(Capability::LocalTranscription)
+        )
+    );
+    h.s.set_capabilities(caps_all(), h.tick(MS)).unwrap();
+    assert_resumes(&mut h, CORRECTED);
+
+    // Geometry changes leave it as they leave an interrupted task.
+    let mut h = kept();
+    let d = h.s.update_geometry(5, h.tick(MS)).unwrap();
+    assert_eq!((d.state, d.flags), (State::Listening, flags::RESUMABLE));
+    let d = h.s.cancel_listening(h.tick(MS)).unwrap();
+    assert_returned(&d, Reason::ListeningCancelled);
+    let q = h.s.resume(h.tick(MS)).unwrap();
+    assert_eq!(
+        (q.effect, q.reason),
+        (Effect::QueryElements, Reason::Resumed)
+    );
+}

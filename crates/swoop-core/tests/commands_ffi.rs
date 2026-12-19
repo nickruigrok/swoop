@@ -458,11 +458,12 @@ fn lifecycle_and_config_validation() {
     // Version 8 adds submit_goal, whose text the local grammar never reads.
     // Version 9 adds the model-proposed press primitive, the press element
     // operation and the label-changed fact. Version 10 adds the
-    // highlight-only check box, radio button, link, tab and switch roles. A
-    // client built against an earlier version is refused rather than
-    // silently misled.
-    assert_eq!(swoop_commands_abi_version(), 10);
-    for old in [3, 4, 5, 6, 7, 8, 9] {
+    // highlight-only check box, radio button, link, tab and switch roles.
+    // Version 11 adds begin_listening_keeping_task, which keeps a resumable
+    // interrupted task while its correction is spoken. A client built
+    // against an earlier version is refused rather than silently misled.
+    assert_eq!(swoop_commands_abi_version(), 11);
+    for old in [3, 4, 5, 6, 7, 8, 9, 10] {
         config.abi_version = old;
         assert_eq!(
             // SAFETY: valid config and out pointers.
@@ -2061,4 +2062,57 @@ fn highlight_only_roles_cross_the_boundary_without_operations() {
         a.submit_elements(&snapshot, &[control(1, 13, 0)], b"", &mut d),
         SWOOP_CMD_ERR_INVALID_ARGUMENT
     );
+}
+
+#[test]
+fn listening_keeping_an_interrupted_task_through_the_c_abi() {
+    let mut a = Abi::new();
+    let mut d = SwoopCommandDecision::default();
+    let text = "focus search";
+    // SAFETY: a live handle; every pointer is valid or deliberately null.
+    unsafe {
+        assert_eq!(
+            swoop_commands_begin_listening_keeping_task(ptr::null_mut(), 0, &raw mut d),
+            SWOOP_CMD_ERR_NULL_POINTER
+        );
+        let now = a.tick();
+        assert_eq!(
+            swoop_commands_submit_request(a.h, text.as_ptr(), text.len(), 1, now, &raw mut d),
+            SWOOP_CMD_OK
+        );
+        assert_eq!(d.effect, Effect::QueryElements as u32);
+        assert_eq!(
+            swoop_commands_escape(a.h, a.tick(), &raw mut d),
+            SWOOP_CMD_OK
+        );
+        assert_eq!(d.state, State::Interrupted as u32);
+        assert_eq!(
+            swoop_commands_begin_listening_keeping_task(a.h, a.tick(), &raw mut d),
+            SWOOP_CMD_OK
+        );
+        assert_eq!(
+            (d.state, d.flags),
+            (State::Listening as u32, flags::RESUMABLE)
+        );
+        assert_eq!(
+            swoop_commands_cancel_listening(a.h, a.tick(), &raw mut d),
+            SWOOP_CMD_OK
+        );
+        assert_eq!(
+            (d.state, d.reason, d.flags),
+            (
+                State::Interrupted as u32,
+                Reason::ListeningCancelled as u32,
+                flags::RESUMABLE
+            )
+        );
+        assert_eq!(
+            swoop_commands_resume(a.h, a.tick(), &raw mut d),
+            SWOOP_CMD_OK
+        );
+        assert_eq!(
+            (d.effect, d.reason),
+            (Effect::QueryElements as u32, Reason::Resumed as u32)
+        );
+    }
 }

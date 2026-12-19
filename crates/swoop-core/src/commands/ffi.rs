@@ -801,6 +801,18 @@ pub unsafe extern "C" fn swoop_commands_begin_listening(
 /// # Safety
 /// `handle` must be a live handle and `out` writable.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn swoop_commands_begin_listening_keeping_task(
+    handle: *mut SwoopCommands,
+    now_ns: u64,
+    out: *mut SwoopCommandDecision,
+) -> SwoopCommandStatus {
+    // SAFETY: forwarded caller contract.
+    unsafe { decide(handle, out, |s| s.begin_listening_keeping_task(now_ns)) }
+}
+
+/// # Safety
+/// `handle` must be a live handle and `out` writable.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn swoop_commands_cancel_listening(
     handle: *mut SwoopCommands,
     now_ns: u64,

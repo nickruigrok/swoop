@@ -134,7 +134,7 @@ static void propose(SwoopCommands *h, SwoopCommandDecision *d, uint32_t kind, ui
 
 int main(void) {
     CHECK(swoop_commands_abi_version() == SWOOP_COMMANDS_ABI_VERSION);
-    _Static_assert(SWOOP_COMMANDS_ABI_VERSION == 10, "highlight-only roles");
+    _Static_assert(SWOOP_COMMANDS_ABI_VERSION == 11, "listening that keeps an interrupted task");
     _Static_assert(SWOOP_CMD_ROLE_CHECK_BOX == 8 && SWOOP_CMD_ROLE_RADIO_BUTTON == 9 && SWOOP_CMD_ROLE_LINK == 10
                        && SWOOP_CMD_ROLE_TAB == 11 && SWOOP_CMD_ROLE_SWITCH == 12,
                    "highlight-only roles");
@@ -439,6 +439,26 @@ int main(void) {
         CHECK(d.reason == SWOOP_CMD_REASON_VOICE_FAILED && d.state == SWOOP_CMD_STATE_READY);
         CHECK(d.cleanup & SWOOP_CMD_CLEANUP_CANCEL_AUDIO);
         CHECK(SWOOP_CMD_REASON_VALUE_UNREADABLE == 59);
+        swoop_commands_destroy(h);
+    }
+
+    /* Voice for a correction: a resumable interrupted task is kept until a transcript starts a new one. */
+    {
+        SwoopCommands *h = started(SWOOP_CMD_MODE_GUIDE);
+        SwoopCommandDecision d;
+        CHECK(request(h, "focus search", &d) == SWOOP_CMD_OK);
+        CHECK(d.effect == SWOOP_CMD_EFFECT_QUERY_ELEMENTS);
+        CHECK(swoop_commands_escape(h, tick(), &d) == SWOOP_CMD_OK);
+        CHECK(d.state == SWOOP_CMD_STATE_INTERRUPTED && (d.flags & SWOOP_CMD_FLAG_RESUMABLE));
+        uint64_t start = tick();
+        CHECK(swoop_commands_begin_listening_keeping_task(h, start, &d) == SWOOP_CMD_OK);
+        CHECK(d.state == SWOOP_CMD_STATE_LISTENING && d.flags == SWOOP_CMD_FLAG_RESUMABLE);
+        now_ns = start + 30000000000ULL;
+        CHECK(swoop_commands_poll(h, now_ns, &d) == SWOOP_CMD_OK);
+        CHECK(d.reason == SWOOP_CMD_REASON_VOICE_FAILED && d.state == SWOOP_CMD_STATE_INTERRUPTED);
+        CHECK(d.flags == SWOOP_CMD_FLAG_RESUMABLE && (d.cleanup & SWOOP_CMD_CLEANUP_CANCEL_AUDIO));
+        CHECK(swoop_commands_resume(h, tick(), &d) == SWOOP_CMD_OK);
+        CHECK(d.effect == SWOOP_CMD_EFFECT_QUERY_ELEMENTS && d.reason == SWOOP_CMD_REASON_RESUMED);
         swoop_commands_destroy(h);
     }
 

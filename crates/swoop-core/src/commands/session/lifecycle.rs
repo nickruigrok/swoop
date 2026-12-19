@@ -145,11 +145,21 @@ impl CommandSession {
         // went; the reason and the capability say so together. A
         // simultaneous Act loss shows as the decision's mode (Guide).
         if credential_lost && model_work {
-            return self.cancel_model_work(
+            // The credential loss owns the reason, but a simultaneous loss
+            // of transcription or Act must still end the spoken draft.
+            let stop_audio = listening_lost || (listening && act_lost.is_some());
+            if stop_audio {
+                self.stop_listening(now, Reason::CapabilityLost);
+            }
+            let mut d = self.cancel_model_work(
                 now,
                 Reason::RemoteUnavailable,
                 Some(Capability::CredentialStorage),
             );
+            if stop_audio {
+                d.cleanup |= cleanup::CANCEL_AUDIO;
+            }
+            return d;
         }
         if let Some(missing) = act_lost {
             // A draft dictated in Act is discarded with the mode it was

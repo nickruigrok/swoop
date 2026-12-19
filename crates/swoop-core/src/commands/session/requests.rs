@@ -91,7 +91,10 @@ impl CommandSession {
     /// Lifecycle validation shared by every text submission: applies the
     /// clock and deadlines, checks the session, the state for `source` and
     /// any outstanding dispatch, then discards the previous draft, task and
-    /// interruption under a new generation.
+    /// interruption under a new generation. A task kept while listening
+    /// (see [`CommandSession::begin_listening_keeping_task`]) is discarded
+    /// only once the transcript starts a new task, never by a deadline
+    /// reached first or a transcript the grammar rejects.
     ///
     /// Returns the expiry decision when a deadline applied first, in which
     /// case nothing was submitted.
@@ -118,23 +121,35 @@ impl CommandSession {
         if in_flight {
             return Err(CommandError::InvalidState(IN_FLIGHT));
         }
+        if !active.keeps_task() {
+            active.interruption = None;
+            active.task = None;
+        }
         active.voice = None;
-        active.interruption = None;
-        active.task = None;
         self.generation += 1;
         self.candidates.clear();
         Ok(None)
     }
 
     /// Asks locally about a submission that never became a task.
+    /// A task kept while listening is Interrupted again, as resumable as it was.
     fn reject_submission(&mut self, now: u64, reason: Reason, intent: IntentKind) -> Decision {
+        let mut kept = None;
         if let Some(active) = self.active.as_mut() {
+            kept = active.task.as_ref().and(active.interruption);
             active.last_intent = intent;
-            active.state = State::Ready;
+            active.state = if kept.is_some() {
+                State::Interrupted
+            } else {
+                State::Ready
+            };
             active.idle_since = now;
         }
         let mut d = self.decision(Effect::Clarify, reason);
         d.cleanup = cleanup::HIDE_HIGHLIGHT;
+        if let Some(interruption) = kept {
+            d.flags |= interruption.flags();
+        }
         d
     }
 
@@ -148,6 +163,8 @@ impl CommandSession {
     ) -> Result<Decision, CommandError> {
         let active = self.active_mut()?;
         active.last_intent = intent.as_ref().map_or(IntentKind::Open, Intent::kind);
+        // The transcript replaces any task kept while it was spoken.
+        active.interruption = None;
         active.task = Some(Task::new(
             grammar::trim_horizontal(text).to_owned(),
             intent,

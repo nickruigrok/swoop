@@ -42,7 +42,7 @@
 extern "C" {
 #endif
 
-#define SWOOP_COMMANDS_ABI_VERSION 10
+#define SWOOP_COMMANDS_ABI_VERSION 11
 #define SWOOP_CMD_NO_DEADLINE UINT64_MAX
 #define SWOOP_CMD_NO_CAPABILITY UINT32_MAX
 #define SWOOP_CMD_CAPABILITY_SLOTS 16
@@ -514,6 +514,18 @@ SwoopCommandStatus swoop_commands_set_consent(SwoopCommands *handle, uint64_t co
  * reported. */
 SwoopCommandStatus swoop_commands_begin_listening(SwoopCommands *handle, uint64_t now_ns,
                                                   SwoopCommandDecision *out);
+/* Since version 11. begin_listening for speech that may replace a resumable
+ * interrupted task (a correction of it). begin_listening discards any task;
+ * this keeps a resumable INTERRUPTED task, paused, until the final transcript
+ * starts a new task. Cancel, failure, either deadline, a capability loss that
+ * ends the draft, or a transcript the grammar rejects returns to INTERRUPTED
+ * with RESUMABLE, the task as it was. Mode, provider, consent and capability
+ * rules apply to the kept task as in INTERRUPTED (the draft goes on unless the
+ * rule ends it). A non-resumable interruption is discarded as by
+ * begin_listening. While a task is kept, every LISTENING decision carries
+ * RESUMABLE. */
+SwoopCommandStatus swoop_commands_begin_listening_keeping_task(SwoopCommands *handle, uint64_t now_ns,
+                                                               SwoopCommandDecision *out);
 SwoopCommandStatus swoop_commands_release_listening(SwoopCommands *handle, uint64_t now_ns,
                                                     SwoopCommandDecision *out);
 SwoopCommandStatus swoop_commands_cancel_listening(SwoopCommands *handle, uint64_t now_ns,
