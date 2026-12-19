@@ -227,7 +227,8 @@ struct CommandStatusView: View {
                 }
                 .accessibilityElement(children: .combine)
             }
-            if let explanation = command.status.modelExplanation, !explanation.isEmpty {
+            // A numbered answer's note goes with its list (never left over without it).
+            if let explanation = command.status.displayedExplanation(with: command.highlight) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(command.status.reason == .modelClarify ? "Reply with more detail" : "Assistant's note (unverified)")
                         .font(.caption.bold())

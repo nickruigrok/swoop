@@ -187,7 +187,9 @@ public final class CommandSession: ObservableObject {
     private var elementsTakeoverRevision: UInt64 = 0
     /// The model's numbered Guide targets after the first, by scoped ID,
     /// only while its proposal is submitted (see ``showHighlight(_:)``).
-    private var pendingNumbered: (generation: UInt64, first: UInt64, rest: [UInt64])?
+    private var pendingNumbered: (generation: UInt64, first: UInt64, rest: [UInt64], list: UInt64)?
+    /// Numbers each numbered answer, binding its note to its own list.
+    private var lastNumberedList: UInt64 = 0
     /// Facts the engine authorized dispatch with, by action ID.
     private var authorized: [UInt64: AccessibilityFacts] = [:]
     private var payload: PendingPayload?
@@ -1600,6 +1602,7 @@ public final class CommandSession: ObservableObject {
                 var next = self.status
                 if !resuming { next.verifiedSteps = 0 }
                 next.modelExplanation = nil
+                next.explainedNumberedList = nil
                 next.providerFailure = nil
                 next.accessibilityFailure = nil
                 next.engineError = nil
@@ -2044,8 +2047,11 @@ public final class CommandSession: ObservableObject {
            d.flags.contains(.modelProposed) {
             next.label = element.flatMap(CommandRemotePayload.describedLabel)
         }
+        // Without the overlay (`noOverlay`) the same list is kept for the
+        // panel's text; `textOnly` keeps it from being drawn.
         if !visual, let element, let frame {
             next.numbered = numberedTargets(for: d, first: element, bounds: bounds, window: CGRect(origin: .zero, size: frame.size))
+            if !next.numbered.isEmpty { next.numberedList = pendingNumbered?.list }
         }
         highlight = next
     }
@@ -2058,7 +2064,7 @@ public final class CommandSession: ObservableObject {
     private func numberedTargets(for d: CommandDecision, first: AccessibilityElement, bounds: CGRect,
                                  window: CGRect) -> [CommandHighlight.NumberedTarget] {
         guard let pending = pendingNumbered, pending.generation == d.generation, pending.first == d.elementID,
-              d.mode == .guide, d.flags.contains(.modelProposed), !d.flags.contains(.noOverlay),
+              d.mode == .guide, d.flags.contains(.modelProposed),
               elementsRevision == d.geometryRevision, numberedHighlightIsCurrent,
               !first.isSecure, Self.isVisible(bounds, in: window) else { return [] }
         var seen: Set<UInt64> = [d.elementID]
@@ -2452,15 +2458,22 @@ public final class CommandSession: ObservableObject {
             case .success(let proposal):
                 let explanation = CommandRemotePayload.explanation(proposal.explanation)
                 let input = pending.mapping.proposal(for: proposal, requestID: d.requestID, generation: d.generation)
-                // Only shown with this proposal's own highlight, if the engine makes one.
+                // Only shown with this proposal's own highlight, if the engine
+                // makes one; its note only with that list (see ``CommandStatus/displayedExplanation(with:)``).
+                var list: UInt64?
                 if case .highlight(.element(let firstID)) = proposal.action, let first = pending.mapping.elementIDs[firstID],
                    let rest = pending.mapping.numberedElements(for: proposal), !rest.isEmpty {
-                    self.pendingNumbered = (d.generation, first, rest)
+                    self.lastNumberedList &+= 1
+                    list = self.lastNumberedList
+                    self.pendingNumbered = (d.generation, first, rest, self.lastNumberedList)
                 }
                 let decision = self.apply({ [engine, clock] () throws(CommandEngineError) in
                     try engine.submitProposal(input, explanation: explanation, now: clock.now())
                 }, annotate: { status in
-                    if !explanation.isEmpty { status.modelExplanation = explanation }
+                    if !explanation.isEmpty {
+                        status.modelExplanation = explanation
+                        status.explainedNumberedList = list
+                    }
                 })
                 self.pendingNumbered = nil
                 accepted = decision.map { !$0.isStale } ?? false

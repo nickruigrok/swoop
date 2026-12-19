@@ -12,6 +12,12 @@ import Testing
 struct NumberedGuideSessionTests {
     private static let request = "compare the search field, Filters and the privacy policy"
     private static let addressLink = "example.invalid/help"
+    private nonisolated static let note = "1 searches, 2 filters"
+
+    /// The model's note as the panel shows it with the current highlight.
+    private static func shownNote(_ h: CommandHarness) -> String? {
+        h.session.status.displayedExplanation(with: h.session.highlight)
+    }
 
     private static func selection(numbered: Bool = true) -> ModelSelection {
         let date = Date(timeIntervalSince1970: 0)
@@ -28,7 +34,7 @@ struct NumberedGuideSessionTests {
                 (label.map { DraftAnsweringAssistant.id(of: $0, in: draft) } ?? draft.elements.first { $0.role == "link" && $0.label == nil }?.id) ?? "e99"
             }
             let element = single ? "\"\(ids[0])\"" : "[" + ids.map { "\"\($0)\"" }.joined(separator: ",") + "]"
-            return #"{"kind":"highlight","element_id":\#(element),"direction":null,"region":null,"text_ref":null,"message":"1 searches, 2 filters"}"#
+            return #"{"kind":"highlight","element_id":\#(element),"direction":null,"region":null,"text_ref":null,"message":"\#(note)"}"#
         }
     }
 
@@ -63,7 +69,7 @@ struct NumberedGuideSessionTests {
         let window = CGRect(origin: .zero, size: AXFixtureScene.windowFrame.size)
         #expect(highlight.numbered.allSatisfy { window.intersects($0.bounds) && !$0.bounds.isEmpty })
         #expect(Set(highlight.numbered.map(\.elementID)).count == 2 && !highlight.numbered.contains { $0.elementID == highlight.elementID })
-        #expect(h.session.status.modelExplanation == "1 searches, 2 filters")
+        #expect(h.session.status.modelExplanation == Self.note && Self.shownNote(h) == Self.note)
         #expect(h.session.approval == nil)
         #expect(h.accessibility.performs == 0)
         #expect(h.mutations.isEmpty)
@@ -89,6 +95,7 @@ struct NumberedGuideSessionTests {
         #expect(h.session.highlight?.numbered.count == 1)
         h.physicalInput(.scroll)
         #expect(await eventually { h.session.highlight == nil })
+        #expect(Self.shownNote(h) == nil)
         #expect(h.session.status.isActive)
         #expect(h.accessibility.performs == 0)
     }
@@ -107,6 +114,7 @@ struct NumberedGuideSessionTests {
         #expect(h.session.highlight?.numbered.count == 1)
         h.session.revalidateNumberedHighlight() // The app's window check.
         #expect(h.session.highlight == nil)
+        #expect(Self.shownNote(h) == nil)
         #expect(h.accessibility.performs == 0)
     }
 
@@ -162,6 +170,7 @@ struct NumberedGuideSessionTests {
         #expect(h.session.highlight?.numbered.isEmpty == false)
         await h.session.selectModel(ScriptedRemote.connection, Self.selection(), signedIn: false)
         #expect(h.session.highlight == nil)
+        #expect(Self.shownNote(h) == nil)
 
         let (other, _) = try await harness(answer: Self.answer(["Search", "Filters"]))
         other.session.submit(Self.request, modelFirst: true)
@@ -173,6 +182,7 @@ struct NumberedGuideSessionTests {
                                                                   numberedHighlights: .verified(on: date)))
         await other.session.selectModel(ScriptedRemote.connection, next, signedIn: true)
         #expect(other.session.highlight == nil)
+        #expect(Self.shownNote(other) == nil)
     }
 
     @Test("Shown without the overlay, a numbered answer keeps a withheld link caption withheld")
@@ -183,9 +193,107 @@ struct NumberedGuideSessionTests {
         h.session.submit(Self.request, modelFirst: true)
         await h.session.settle()
         let highlight = try #require(h.session.highlight)
-        #expect(highlight.textOnly && highlight.numbered.isEmpty)
+        // The whole list, for the panel's text; never drawn.
+        #expect(highlight.textOnly && !highlight.canDraw)
         #expect(highlight.role == .link && highlight.label == nil)
+        #expect(highlight.numbered.map(\.label) == ["Filters"] && highlight.numbered.map(\.role) == [.menuButton])
+        #expect(Self.shownNote(h) == Self.note)
         #expect(h.accessibility.performs == 0)
+    }
+
+    @Test("Without the overlay, all four controls are listed in order, with the note, and input still clears them")
+    func textOnlyFullList() async throws {
+        var capabilities = CommandHarness.capabilities
+        capabilities[.overlayPositioning] = .unsupported
+        let (h, _) = try await harness(capabilities: capabilities, answer: Self.answer(["Search", nil, "Filters", "Privacy policy"]))
+        h.session.submit(Self.request, modelFirst: true)
+        await h.session.settle()
+        let highlight = try #require(h.session.highlight)
+        #expect(highlight.textOnly && !highlight.canDraw)
+        #expect(highlight.label == "Search" && highlight.role == .searchField)
+        #expect(highlight.numbered.map(\.label) == [nil, "Filters", "Privacy policy"])
+        #expect(highlight.numbered.map(\.role) == [.link, .menuButton, .link])
+        #expect(Self.shownNote(h) == Self.note)
+        #expect(h.session.approval == nil && h.accessibility.performs == 0 && h.mutations.isEmpty)
+
+        // Text that names the controls goes stale with them, exactly as the badges do.
+        h.physicalInput(.scroll)
+        #expect(await eventually { h.session.highlight == nil })
+        #expect(Self.shownNote(h) == nil)
+        #expect(h.session.status.isActive)
+    }
+
+    @Test("The note of a numbered answer goes with its list, without a new status that could be read aloud")
+    func noteFollowsList() async throws {
+        let (h, _) = try await harness(answer: Self.answer(["Search", "Filters"]))
+        h.session.submit(Self.request, modelFirst: true)
+        await h.session.settle()
+        #expect(h.session.highlight?.numbered.count == 1)
+        #expect(Self.shownNote(h) == Self.note)
+        let shown = h.session.status
+        #expect(VoiceConversationResponse(status: shown, id: 1) == nil)
+
+        h.physicalInput(.scroll)
+        #expect(await eventually { h.session.highlight == nil })
+        #expect(Self.shownNote(h) == nil)
+        // Hidden, not cleared: the status is unchanged, so nothing new is published or spoken.
+        #expect(h.session.status == shown)
+        #expect(h.session.status.modelExplanation == Self.note)
+        #expect(VoiceConversationResponse(status: h.session.status, id: 2) == nil)
+    }
+
+    @Test("A numbered answer's note is shown only with that answer's own list; any other note as before")
+    func noteBinding() {
+        var status = CommandStatus()
+        status.state = .ready
+        status.reason = .located
+        status.modelExplanation = Self.note
+        status.explainedNumberedList = 7
+        var single = CommandHighlight(elementID: 1, bounds: CGRect(x: 10, y: 10, width: 40, height: 20), geometryRevision: 1,
+                                      windowFrame: AXFixtureScene.windowFrame, textOnly: false, isModelProposed: true,
+                                      isVisualEstimate: false, isTentative: false)
+        var numbered = single
+        numbered.numbered = [.init(elementID: 2, bounds: CGRect(x: 60, y: 10, width: 40, height: 20), label: "Filters", role: .menuButton)]
+        numbered.numberedList = 7
+        #expect(status.displayedExplanation(with: numbered) == Self.note)
+        var textOnly = numbered
+        textOnly.textOnly = true
+        #expect(status.displayedExplanation(with: textOnly) == Self.note && !textOnly.canDraw)
+        // Fell back to one highlight, hidden, or another answer's list: no note.
+        #expect(status.displayedExplanation(with: single) == nil)
+        #expect(status.displayedExplanation(with: nil) == nil)
+        var other = numbered
+        other.numberedList = 8
+        #expect(status.displayedExplanation(with: other) == nil)
+        // Never readable aloud either way.
+        #expect(VoiceConversationResponse(status: status, id: 1) == nil)
+
+        // An ordinary note does not depend on the highlight.
+        status.explainedNumberedList = nil
+        #expect(status.displayedExplanation(with: nil) == Self.note)
+        single.numberedList = nil
+        #expect(status.displayedExplanation(with: single) == Self.note)
+        status.modelExplanation = ""
+        #expect(status.displayedExplanation(with: single) == nil)
+    }
+
+    @Test("A newer answer's note is never hidden by an earlier list")
+    func newerNote() async throws {
+        let (h, _) = try await harness { draft in
+            draft.instruction.hasPrefix("only")
+                ? Self.answer(["Filters"], single: true)(draft)
+                : Self.answer(["Search", "Filters"])(draft)
+        }
+        h.session.submit(Self.request, modelFirst: true)
+        await h.session.settle()
+        #expect(h.session.highlight?.numbered.count == 1 && Self.shownNote(h) == Self.note)
+        h.session.submit("only the filters", modelFirst: true)
+        await h.session.settle()
+        #expect(h.session.highlight?.numbered.isEmpty == true && h.session.highlight?.label == "Filters")
+        #expect(Self.shownNote(h) == Self.note)
+        h.session.submit(Self.request, modelFirst: true)
+        await h.session.settle()
+        #expect(h.session.highlight?.numbered.count == 1 && Self.shownNote(h) == Self.note)
     }
 
     @Test("A single highlight is unchanged: same list form allowed, no numbering, and a scroll leaves it")
@@ -195,6 +303,7 @@ struct NumberedGuideSessionTests {
         await h.session.settle()
         let highlight = try #require(h.session.highlight)
         #expect(highlight.numbered.isEmpty && highlight.label == "Filters")
+        #expect(Self.shownNote(h) == Self.note)
         h.physicalInput(.scroll)
         #expect(!(await eventually(timeout: .milliseconds(200)) { h.session.highlight == nil }))
         h.physicalInput(.pointerButton)
@@ -202,6 +311,7 @@ struct NumberedGuideSessionTests {
         await h.session.settle()
         h.session.revalidateNumberedHighlight()
         #expect(h.session.highlight?.label == "Filters")
+        #expect(Self.shownNote(h) == Self.note)
     }
 
     @Test("Lost input observation or a lost capability hides it; a capability refresh re-checks it")
@@ -213,6 +323,7 @@ struct NumberedGuideSessionTests {
         h.input.loseReliability()
         h.session.updateCapabilities(CommandHarness.capabilities)
         #expect(h.session.highlight == nil)
+        #expect(Self.shownNote(h) == nil)
 
         let (other, _) = try await harness(answer: Self.answer(["Search", "Filters"]))
         other.session.submit(Self.request, modelFirst: true)
@@ -230,6 +341,7 @@ struct NumberedGuideSessionTests {
         #expect(moved.session.highlight?.numbered.isEmpty == false)
         await moved.session.updateGeometry(AccessibilityGeometry(revision: 2, frame: AXFixtureScene.windowFrame.offsetBy(dx: 10, dy: 0)))
         #expect(moved.session.highlight == nil)
+        #expect(Self.shownNote(moved) == nil)
 
         let (stopped, _) = try await harness(answer: Self.answer(["Search", "Filters"]))
         stopped.session.submit(Self.request, modelFirst: true)
@@ -237,6 +349,7 @@ struct NumberedGuideSessionTests {
         #expect(stopped.session.highlight?.numbered.isEmpty == false)
         stopped.session.stop()
         #expect(stopped.session.highlight == nil)
+        #expect(Self.shownNote(stopped) == nil)
 
         let (shut, _) = try await harness(answer: Self.answer(["Search", "Filters"]))
         shut.session.submit(Self.request, modelFirst: true)

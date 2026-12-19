@@ -39,10 +39,14 @@ struct SessionNumberedGuideTests {
         #expect(visible.numbered.map(\.label) == ["Results"])
         #expect(visible.numbered.first?.bounds == CGRect(x: 10, y: 40, width: 400, height: 300))
         #expect(CommandStatusView.describe(visible).hasPrefix("Highlighted in order: 1. “Search” search field; 2. “Results” scroll area"))
+        // The panel's note (CommandStatusView) goes with the list.
+        #expect(h.command.status.displayedExplanation(with: h.command.highlight) == "1 searches, 2 shows results")
         #expect(h.accessibility.performed.isEmpty)
 
         h.input.physical(.scroll, to: SessionHarness.targetPID)
         #expect(await eventually { h.controller.visibleHighlight == nil && h.command.highlight == nil })
+        #expect(h.command.status.displayedExplanation(with: h.command.highlight) == nil)
+        #expect(h.command.status.modelExplanation != nil) // Kept, so it is never read aloud.
         #expect(h.accessibility.performed.isEmpty)
     }
 
