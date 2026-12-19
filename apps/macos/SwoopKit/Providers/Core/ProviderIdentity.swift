@@ -141,25 +141,32 @@ public struct ModelCapabilities: Hashable, Codable, Sendable {
     public var imageInput: CapabilityVerification
     /// The output mode both results above were tested in. Requests use it.
     public var outputMode: ProposalOutputMode
+    /// Numbered Guide highlights (an ordered list of element IDs), tested in
+    /// `outputMode`. Without it Guide asks for a single target, as before.
+    public var numberedHighlights: CapabilityVerification
 
     public init(structuredProposals: CapabilityVerification = .unverified,
                 imageInput: CapabilityVerification = .unverified,
-                outputMode: ProposalOutputMode = .nativeSchema) {
+                outputMode: ProposalOutputMode = .nativeSchema,
+                numberedHighlights: CapabilityVerification = .unverified) {
         self.structuredProposals = structuredProposals
         self.imageInput = imageInput
         self.outputMode = outputMode
+        self.numberedHighlights = numberedHighlights
     }
 
     public static let unverified = ModelCapabilities()
 
-    private enum CodingKeys: String, CodingKey { case structuredProposals, imageInput, outputMode }
+    private enum CodingKeys: String, CodingKey { case structuredProposals, imageInput, outputMode, numberedHighlights }
 
     /// Results stored before output modes existed were native-schema tests.
-    /// An output mode this build does not know verifies nothing.
+    /// An output mode this build does not know verifies nothing. Numbered
+    /// highlights stored before they existed, or unreadable, are unverified.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         structuredProposals = try container.decode(CapabilityVerification.self, forKey: .structuredProposals)
         imageInput = try container.decode(CapabilityVerification.self, forKey: .imageInput)
+        numberedHighlights = (try? container.decodeIfPresent(CapabilityVerification.self, forKey: .numberedHighlights)) ?? .unverified
         guard let raw = try container.decodeIfPresent(String.self, forKey: .outputMode) else {
             outputMode = .nativeSchema
             return

@@ -431,17 +431,22 @@ public actor ProviderAccounts {
     /// account changes while it runs; in that case the (potentially billable)
     /// image step never starts.
     public func verify(_ connection: ConnectionID, model: ModelID, includeImage: Bool,
-                       outputMode: ProposalOutputMode = .nativeSchema) async throws(ProviderFailure) -> ModelCapabilities {
-        try await verifyReporting(connection, model: model, includeImage: includeImage, outputMode: outputMode).capabilities
+                       outputMode: ProposalOutputMode = .nativeSchema,
+                       includeNumbered: Bool = false) async throws(ProviderFailure) -> ModelCapabilities {
+        try await verifyReporting(connection, model: model, includeImage: includeImage, outputMode: outputMode,
+                                  includeNumbered: includeNumbered).capabilities
     }
 
-    /// Same as ``verify(_:model:includeImage:outputMode:)``, and says how each
+    /// Same as ``verify(_:model:includeImage:outputMode:includeNumbered:)``, and says how each
     /// step ended. Tests exactly `outputMode`, which the user chose: a failure
     /// never starts a test in another mode, and nothing is retried. A passed
     /// test stores `outputMode` for this pair; a failed one replaces the stored
     /// result unless it would discard a verified result of another mode.
+    /// `includeNumbered` adds the numbered Guide highlight step after a
+    /// passed proposal step; its failure only keeps Guide to single targets.
     public func verifyReporting(_ connection: ConnectionID, model: ModelID, includeImage: Bool,
-                                outputMode: ProposalOutputMode) async throws(ProviderFailure) -> ModelVerificationReport {
+                                outputMode: ProposalOutputMode,
+                                includeNumbered: Bool = false) async throws(ProviderFailure) -> ModelVerificationReport {
         guard let found = self.connection(connection), let adapter = factory.adapter(for: found) else {
             throw .noSelection
         }
@@ -454,6 +459,7 @@ public actor ProviderAccounts {
         var capabilities = stored.outputMode == outputMode ? stored : ModelCapabilities(outputMode: outputMode)
         let proposal: ModelVerificationOutcome
         var image: ModelVerificationOutcome?
+        var numbered: ModelVerificationOutcome?
         do throws(ProviderFailure) {
             // Every kind, the scripted provider included, goes through its adapter
             // with the same synthetic requests, so the fake and real adapters agree.
@@ -468,7 +474,17 @@ public actor ProviderAccounts {
                 // Images are only ever sent with a structured request; an
                 // earlier image result says nothing about this answer.
                 capabilities.imageInput = .unverified
-            } else if includeImage {
+                capabilities.numberedHighlights = .unverified
+            } else if includeNumbered {
+                let (request, body) = try ModelVerification.numberedBody(model: model, outputMode: outputMode)
+                let outcome = try await check(adapter, body, verification: id) {
+                    ModelVerification.checkNumbered($0, request: request)
+                }
+                capabilities.numberedHighlights = outcome == .passed ? .verified(on: now()) : .unsupported
+                numbered = outcome
+                try ensureCurrent(id, connection: connection, revision: revision)
+            }
+            if proposal == .passed, includeImage {
                 let outcome = try await check(adapter, try ModelVerification.imageBody(model: model, outputMode: outputMode),
                                               verification: id, capability: .imageInput, ModelVerification.checkImage)
                 capabilities.imageInput = outcome == .passed ? .verified(on: now()) : .unsupported
@@ -490,7 +506,7 @@ public actor ProviderAccounts {
             await record(ModelSelection(connectionID: connection, modelID: model, capabilities: capabilities))
         }
         return ModelVerificationReport(capabilities: keepsOtherMode ? stored : capabilities, outputMode: outputMode,
-                                       proposal: proposal, image: image)
+                                       proposal: proposal, image: image, numbered: numbered)
     }
 
     // MARK: Private

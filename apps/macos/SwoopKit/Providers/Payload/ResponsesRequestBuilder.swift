@@ -17,7 +17,7 @@ enum ResponsesRequestBuilder {
             ])
         }
         return try encode(model: model, instructions: ProposalSchema.instructions(for: request.draft), content: content,
-                          format: ProposalSchema.responseFormat, outputMode: outputMode)
+                          format: ProposalSchema.responseFormat(for: request.draft), outputMode: outputMode)
     }
 
     /// In ``ProposalOutputMode/instructedJSON``, `format`'s schema is written

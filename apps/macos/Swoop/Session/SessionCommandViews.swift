@@ -227,7 +227,8 @@ struct CommandStatusView: View {
                 }
                 .accessibilityElement(children: .combine)
             }
-            if let explanation = command.status.modelExplanation, !explanation.isEmpty {
+            // A numbered answer's note goes with its list (never left over without it).
+            if let explanation = command.status.displayedExplanation(with: command.highlight) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(command.status.reason == .modelClarify ? "Reply with more detail" : "Assistant's note (unverified)")
                         .font(.caption.bold())
@@ -322,6 +323,10 @@ struct CommandStatusView: View {
         let subject = highlight.isVisualEstimate && highlight.elementID == 0
             ? "an area of the window" : name(label: highlight.label, role: highlight.role)
         var parts = ["Highlighted: \(subject)"]
+        if !highlight.numbered.isEmpty {
+            let names = [subject] + highlight.numbered.map { name(label: $0.label, role: $0.role) }
+            parts = ["Highlighted in order: " + names.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "; ")]
+        }
         if let direction = highlight.direction { parts.append("scroll \(direction == .up ? "up" : "down")") }
         if highlight.isTentative { parts.append("visible match, other matches may exist") }
         if highlight.isVisualEstimate { parts.append("approximate, from the window image") }

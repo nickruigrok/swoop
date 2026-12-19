@@ -59,6 +59,10 @@ public struct ProviderProposal: Hashable, Sendable {
     public let requestID: ProviderRequestID
     public let generation: ProviderGeneration
     public let action: Action
+    /// Guide only: the elements numbered 2, 3, … after the highlighted one,
+    /// in order. Each is a distinct supplied element offering `highlight`
+    /// with window bounds. Display only: never planned, approved or performed.
+    public internal(set) var numberedTargets: [String] = []
     /// Short explanation shown to the user. Untrusted model output: display only.
     public let explanation: String
 

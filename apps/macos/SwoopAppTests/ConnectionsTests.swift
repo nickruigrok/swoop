@@ -810,6 +810,14 @@ struct ConnectionPresentationTests {
         #expect(ConnectionPresentation.spendingTerms(for: .openAIAPIKey).contains("billed to your OpenAI API account"))
         #expect(ConnectionPresentation.spendingTerms(for: .chatGPTPlan).contains("never switches"))
         #expect(ConnectionPresentation.verificationRequestCount(includeImage: true) == 2)
+        #expect(ConnectionPresentation.verificationRequestCount(includeImage: false, includeNumbered: true) == 2)
+        #expect(ConnectionPresentation.verificationRequestCount(includeImage: true, includeNumbered: true) == 3)
+    }
+
+    @Test func numberedTestDetailNeverClaimsSkippingDropsAVerifiedResult() {
+        #expect(ConnectionPresentation.numberedTestDetail(alreadyVerified: true) == "Already verified. Testing again uses one more request.")
+        let untested = ConnectionPresentation.numberedTestDetail(alreadyVerified: false)
+        #expect(untested.contains("Until this test passes") && !untested.contains("Otherwise"))
     }
 
     @Test func modelLabelsMarkUntestedAndUnsupportedModels() {
@@ -923,6 +931,15 @@ struct ConnectionOutputModeTests {
         #expect(summary(.formatUnsupported).contains("did not accept the request format"))
         #expect(Set([.invalidAnswer, .refused, .formatUnsupported].map { summary($0) }).count == 3)
         #expect(summary(.refused).contains("Guide keeps working on this Mac"))
+        func numbered(_ outcome: ModelVerificationOutcome?) -> String {
+            ConnectionPresentation.verificationSummary(
+                ModelVerificationReport(capabilities: ModelCapabilities(structuredProposals: verified.structuredProposals),
+                                        outputMode: .nativeSchema, proposal: .passed, image: nil, numbered: outcome), testedImage: false)
+        }
+        #expect(numbered(.passed).contains("Numbered Guide highlights: verified."))
+        #expect(numbered(.invalidAnswer).contains("one control at a time"))
+        #expect(numbered(.formatUnsupported).contains("one control at a time"))
+        #expect(!numbered(nil).contains("Numbered"))
         #expect(ConnectionPresentation.verificationFailure(.notEligible).hasPrefix("Account access:"))
         #expect(ConnectionPresentation.verificationFailure(.quotaExceeded).hasPrefix("Usage limit:"))
         #expect(ConnectionPresentation.verificationFailure(.network(offline: true)).hasPrefix("The test could not finish:"))

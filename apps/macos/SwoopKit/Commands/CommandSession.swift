@@ -181,6 +181,15 @@ public final class CommandSession: ObservableObject {
     private var elements: [UInt64: AccessibilityElement] = [:]
     private var observedFocus: AccessibilityFocus = .unknown
     private var elementsRevision: UInt64 = 0
+    /// The gate's ``DispatchGate/State/takeoverRevision`` sampled before
+    /// `elements` was read: any click, key or scroll since may have moved
+    /// what it describes, so a numbered highlight from it is stale.
+    private var elementsTakeoverRevision: UInt64 = 0
+    /// The model's numbered Guide targets after the first, by scoped ID,
+    /// only while its proposal is submitted (see ``showHighlight(_:)``).
+    private var pendingNumbered: (generation: UInt64, first: UInt64, rest: [UInt64], list: UInt64)?
+    /// Numbers each numbered answer, binding its note to its own list.
+    private var lastNumberedList: UInt64 = 0
     /// Facts the engine authorized dispatch with, by action ID.
     private var authorized: [UInt64: AccessibilityFacts] = [:]
     private var payload: PendingPayload?
@@ -1088,8 +1097,11 @@ public final class CommandSession: ObservableObject {
         remote.connection = connection
         remote.selection = binding
         remote.isAvailable = signedIn && verified
+        revalidateNumberedHighlight()
         if selectionChanged || !images || !remote.isAvailable { cancelImageAcquisition() }
         if selectionChanged || !remote.isAvailable {
+            // Its numbers refer to the earlier model's answer.
+            dropNumberedHighlight()
             forgetExchange()
             dropCorrections()
             remote.consentsToText = false
@@ -1590,6 +1602,7 @@ public final class CommandSession: ObservableObject {
                 var next = self.status
                 if !resuming { next.verifiedSteps = 0 }
                 next.modelExplanation = nil
+                next.explainedNumberedList = nil
                 next.providerFailure = nil
                 next.accessibilityFailure = nil
                 next.engineError = nil
@@ -1709,6 +1722,9 @@ public final class CommandSession: ObservableObject {
 
     private func receive(_ signal: TakeoverSignal) {
         guard status.isActive else { return }
+        // Any notice may follow input that moved the controls. Notices can be
+        // coalesced or dropped; the gate's revision is what is compared.
+        revalidateNumberedHighlight()
         switch signal {
         case .input(let input, let generation):
             // Signals arrive late: input observed for work the engine already
@@ -1735,6 +1751,8 @@ public final class CommandSession: ObservableObject {
 
         case .typing:
             onTyping?()
+        case .scrolled:
+            break
         }
     }
 
@@ -1763,6 +1781,7 @@ public final class CommandSession: ObservableObject {
     }
 
     private func pushCapabilities() {
+        revalidateNumberedHighlight()
         let capabilities = effectiveCapabilities
         apply { [engine, clock] () throws(CommandEngineError) in try engine.setCapabilities(capabilities, now: clock.now()) }
     }
@@ -1812,6 +1831,8 @@ public final class CommandSession: ObservableObject {
         switch d.effect {
         case .queryElements:
             var used = geometry
+            // Sampled before the read: input during it makes the snapshot stale.
+            let takeovers = gate.state.takeoverRevision
             var result = await accessibility.snapshot(generation: d.generation, geometry: used)
             if case .failure(.geometryChanged) = result, let latest = await settledGeometry(), latest.revision > used.revision {
                 used = latest
@@ -1821,14 +1842,17 @@ public final class CommandSession: ObservableObject {
             guard isCurrent(d) else { return }
             switch result {
             case .success(let snapshot):
-                let previous = (elements, elementsRevision, observedFocus)
+                // A shown numbered highlight is checked against the snapshot it came from.
+                revalidateNumberedHighlight()
+                let previous = (elements, elementsRevision, observedFocus, elementsTakeoverRevision)
                 observedFocus = snapshot.focus
                 elements = Dictionary(snapshot.elements.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 elementsRevision = snapshot.geometryRevision
+                elementsTakeoverRevision = takeovers
                 let decision = apply { [engine, clock] () throws(CommandEngineError) in
                     try engine.submitElements(snapshot, requestID: d.requestID, generation: d.generation, now: clock.now())
                 }
-                if decision?.isStale ?? true { (elements, elementsRevision, observedFocus) = previous }
+                if decision?.isStale ?? true { (elements, elementsRevision, observedFocus, elementsTakeoverRevision) = previous }
             case .failure(let failure):
                 accessibilityFailed(failure, during: d, geometry: used)
             }
@@ -2012,11 +2036,76 @@ public final class CommandSession: ObservableObject {
             visual = true
         }
         let element = elements[d.elementID]
-        highlight = CommandHighlight(elementID: d.elementID, bounds: bounds, geometryRevision: d.geometryRevision,
-                                     windowFrame: frame ?? .zero, textOnly: d.flags.contains(.noOverlay) || frame == nil,
-                                     isModelProposed: d.flags.contains(.modelProposed), isVisualEstimate: visual,
-                                     isTentative: d.reason == .incompleteEnumeration,
-                                     label: element?.label, role: element?.role, direction: d.direction)
+        var next = CommandHighlight(elementID: d.elementID, bounds: bounds, geometryRevision: d.geometryRevision,
+                                    windowFrame: frame ?? .zero, textOnly: d.flags.contains(.noOverlay) || frame == nil,
+                                    isModelProposed: d.flags.contains(.modelProposed), isVisualEstimate: visual,
+                                    isTentative: d.reason == .incompleteEnumeration,
+                                    label: element?.label, role: element?.role, direction: d.direction)
+        // A numbered answer names each control as the model saw it, also when
+        // it is shown as one highlight or as text: a withheld link caption stays withheld.
+        if let pending = pendingNumbered, pending.generation == d.generation, pending.first == d.elementID,
+           d.flags.contains(.modelProposed) {
+            next.label = element.flatMap(CommandRemotePayload.describedLabel)
+        }
+        // Without the overlay (`noOverlay`) the same list is kept for the
+        // panel's text; `textOnly` keeps it from being drawn.
+        if !visual, let element, let frame {
+            next.numbered = numberedTargets(for: d, first: element, bounds: bounds, window: CGRect(origin: .zero, size: frame.size))
+            if !next.numbered.isEmpty { next.numberedList = pendingNumbered?.list }
+        }
+        highlight = next
+    }
+
+    /// The numbered targets after the first of the model's Guide highlight
+    /// `d`: all of them, in the model's order, or none. Every one must be a
+    /// distinct, non-secure element of the snapshot the request described, of
+    /// the highlight's own window frame, visible in it, with no click, key or
+    /// scroll observed since that snapshot was read and input still observable.
+    private func numberedTargets(for d: CommandDecision, first: AccessibilityElement, bounds: CGRect,
+                                 window: CGRect) -> [CommandHighlight.NumberedTarget] {
+        guard let pending = pendingNumbered, pending.generation == d.generation, pending.first == d.elementID,
+              d.mode == .guide, d.flags.contains(.modelProposed),
+              elementsRevision == d.geometryRevision, numberedHighlightIsCurrent,
+              !first.isSecure, Self.isVisible(bounds, in: window) else { return [] }
+        var seen: Set<UInt64> = [d.elementID]
+        var targets: [CommandHighlight.NumberedTarget] = []
+        for id in pending.rest {
+            guard seen.insert(id).inserted, let element = elements[id], !element.isSecure,
+                  Self.isVisible(element.bounds, in: window) else { return [] }
+            targets.append(.init(elementID: id, bounds: element.bounds,
+                                 label: CommandRemotePayload.describedLabel(element), role: element.role))
+        }
+        return targets
+    }
+
+    private static func isVisible(_ rect: CGRect, in window: CGRect) -> Bool {
+        [rect.minX, rect.minY, rect.width, rect.height].allSatisfy(\.isFinite) && !rect.isEmpty && window.intersects(rect)
+    }
+
+    /// Numbered highlights need a verified model and observed scrolling:
+    /// without seeing a scroll, Swoop could not tell when their positions go stale.
+    private var numberedHighlightsAvailable: Bool {
+        remote.selection?.capabilities.numberedHighlights.isVerified == true && takeover?.isReliable == true
+    }
+
+    /// Still available, and no input the gate counts as a takeover (a click,
+    /// key or scroll outside Swoop's panel; never pointer travel) since the
+    /// snapshot was read.
+    private var numberedHighlightIsCurrent: Bool {
+        numberedHighlightsAvailable && gate.state.takeoverRevision == elementsTakeoverRevision
+    }
+
+    /// Hides a numbered highlight that can no longer be kept current. Never
+    /// shows one again: only the engine's next highlight does. Called on every
+    /// takeover notice and on the app's periodic window check, so a dropped or
+    /// coalesced notice is caught within one check.
+    public func revalidateNumberedHighlight() {
+        if highlight?.numbered.isEmpty == false, !numberedHighlightIsCurrent { highlight = nil }
+    }
+
+    /// Hides any numbered highlight at once (a changed model or connection).
+    private func dropNumberedHighlight() {
+        if highlight?.numbered.isEmpty == false { highlight = nil }
     }
 
     private func showApproval(_ d: CommandDecision) {
@@ -2117,7 +2206,8 @@ public final class CommandSession: ObservableObject {
                                            priorOutcomes: priorOutcomes, allowsUnquotedText: modelFirstTask,
                                            mode: modelFirstTask ? d.mode : nil, focus: observedFocus,
                                            partialElements: d.flags.contains(.partialElements), previousExchange: taskContext,
-                                           correction: modelFirstTask ? taskCorrection : nil)
+                                           correction: modelFirstTask ? taskCorrection : nil,
+                                           numberedHighlights: modelFirstTask && numberedHighlightsAvailable)
         let draft = mapping.draft
         let sequencer = sequencer, me = sequencerID
         let result = await enqueueRemote { [weak self] () async -> Result<PreparedProviderRequest, ProviderFailure>? in
@@ -2368,11 +2458,24 @@ public final class CommandSession: ObservableObject {
             case .success(let proposal):
                 let explanation = CommandRemotePayload.explanation(proposal.explanation)
                 let input = pending.mapping.proposal(for: proposal, requestID: d.requestID, generation: d.generation)
+                // Only shown with this proposal's own highlight, if the engine
+                // makes one; its note only with that list (see ``CommandStatus/displayedExplanation(with:)``).
+                var list: UInt64?
+                if case .highlight(.element(let firstID)) = proposal.action, let first = pending.mapping.elementIDs[firstID],
+                   let rest = pending.mapping.numberedElements(for: proposal), !rest.isEmpty {
+                    self.lastNumberedList &+= 1
+                    list = self.lastNumberedList
+                    self.pendingNumbered = (d.generation, first, rest, self.lastNumberedList)
+                }
                 let decision = self.apply({ [engine, clock] () throws(CommandEngineError) in
                     try engine.submitProposal(input, explanation: explanation, now: clock.now())
                 }, annotate: { status in
-                    if !explanation.isEmpty { status.modelExplanation = explanation }
+                    if !explanation.isEmpty {
+                        status.modelExplanation = explanation
+                        status.explainedNumberedList = list
+                    }
                 })
+                self.pendingNumbered = nil
                 accepted = decision.map { !$0.isStale } ?? false
                 // Retain one completed text turn only. Never carry images, element IDs,
                 // rejected proposals, or an answer that lost its consent or task.

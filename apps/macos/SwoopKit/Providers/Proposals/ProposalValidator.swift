@@ -16,7 +16,25 @@ public enum ProposalValidator {
         try requireExactFields(object, ProposalSchema.fields)
 
         let kind = try string(object["kind"])
-        let elementID = try optionalString(object["element_id"])
+        let draft = request.draft
+        let elementID: String?
+        var numbered: [String] = []
+        if let list = object["element_id"] as? [Any] {
+            // Only a Guide highlight that was offered the list form; every
+            // entry a distinct ID string. The first is the highlight itself.
+            guard draft.allowsNumberedHighlights, kind == "highlight",
+                  (2...ProposalSchema.maxNumberedTargets).contains(list.count) else { throw .invalidResponse(.invalidValue) }
+            var ids: [String] = []
+            for entry in list {
+                guard let id = try optionalString(entry), !ids.contains(id) else { throw .invalidResponse(.invalidValue) }
+                try requireNumberable(id, in: draft)
+                ids.append(id)
+            }
+            elementID = ids.first
+            numbered = Array(ids.dropFirst())
+        } else {
+            elementID = try optionalString(object["element_id"])
+        }
         let directionValue = try optionalString(object["direction"])
         let textReference = try parseTextReference(object["text_ref"], allowingLiteral: request.draft.allowsInstructionText)
         let region = try optionalRegion(object["region"])
@@ -37,7 +55,6 @@ public enum ProposalValidator {
 
         let unused = Unused(elementID: elementID == nil, direction: direction == nil, region: region == nil,
                             textReference: textReference == nil)
-        let draft = request.draft
         let action: ProviderProposal.Action
         switch kind {
         case "highlight":
@@ -102,7 +119,9 @@ public enum ProposalValidator {
         default:
             throw .invalidResponse(.invalidValue)
         }
-        return ProviderProposal(requestID: request.id, generation: request.generation, action: action, explanation: message)
+        var proposal = ProviderProposal(requestID: request.id, generation: request.generation, action: action, explanation: message)
+        proposal.numberedTargets = numbered
+        return proposal
     }
 
     private struct Unused {
@@ -136,7 +155,9 @@ public enum ProposalValidator {
             case 9, 10, 13, 32: continue
             case UInt8(ascii: "\""): inString = true
             case UInt8(ascii: ":"): members += 1
-            case UInt8(ascii: "}") where afterComma: throw .invalidResponse(.malformedJSON)
+            // A trailing comma, in an object or in a numbered list.
+            case UInt8(ascii: "}") where afterComma, UInt8(ascii: "]") where afterComma:
+                throw .invalidResponse(.malformedJSON)
             default: break
             }
             afterComma = byte == UInt8(ascii: ",")
@@ -154,6 +175,15 @@ public enum ProposalValidator {
                                        in draft: ProviderRequestDraft) throws(ProviderFailure) {
         guard let element = draft.elements.first(where: { $0.id == id }) else { throw .invalidResponse(.unknownElement) }
         guard element.actions.contains(action) else { throw .invalidResponse(.actionNotOffered) }
+    }
+
+    /// A numbered entry: a supplied element offering `highlight` that has
+    /// window bounds (so never a secure field, which is described by role only).
+    private static func requireNumberable(_ id: String, in draft: ProviderRequestDraft) throws(ProviderFailure) {
+        try requireElement(id, offering: .highlight, in: draft)
+        guard let bounds = draft.elements.first(where: { $0.id == id })?.windowBounds, !bounds.isEmpty else {
+            throw .invalidResponse(.invalidValue)
+        }
     }
 
     private static func present<T>(_ value: T?) throws(ProviderFailure) -> T {

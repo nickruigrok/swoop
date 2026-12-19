@@ -17,8 +17,14 @@ public struct CommandStatus: Sendable, Equatable {
     /// A submitted primitive may have taken effect without verification.
     public var effectUncertain = false
     public var verifiedSteps = 0
-    /// Display-only text from the last model proposal.
+    /// Display-only text from the last model proposal. Present it with
+    /// ``displayedExplanation(with:)``. Kept while the note is hidden, so
+    /// hiding it never makes the status readable aloud
+    /// (``VoiceConversationResponse``) or publishes a new one.
     public var modelExplanation: String?
+    /// The numbered list `modelExplanation` describes, when it answered with
+    /// one (see ``CommandHighlight/numberedList``).
+    public internal(set) var explainedNumberedList: UInt64?
     /// Why Accessibility work stopped, when that ended or interrupted a task.
     public var accessibilityFailure: AccessibilityFailure?
     /// Why the last remote request failed, with its full local message.
@@ -43,6 +49,17 @@ public struct CommandStatus: Sendable, Equatable {
             return "I found a visible match. There may be others in the part of the window I couldn’t check."
         }
         return reason.message(capability: capability)
+    }
+
+    /// The model's note to show with `highlight`. A note written for a
+    /// numbered answer names controls 2, 3, …, so it is shown only while that
+    /// answer's own numbered list is: never with a single highlight it fell
+    /// back to, nor after the list was hidden or replaced.
+    public func displayedExplanation(with highlight: CommandHighlight?) -> String? {
+        guard let modelExplanation, !modelExplanation.isEmpty else { return nil }
+        guard let list = explainedNumberedList else { return modelExplanation }
+        guard let highlight, !highlight.numbered.isEmpty, highlight.numberedList == list else { return nil }
+        return modelExplanation
     }
 }
 
@@ -72,6 +89,24 @@ public struct CommandHighlight: Sendable, Equatable {
     public var role: AccessibilityRole?
     /// For a scroll request: the direction to scroll (Guide shows it; Act performed it).
     public var direction: AccessibilityScrollDirection?
+
+    /// A model's Guide comparison or walkthrough: the controls numbered 2, 3,
+    /// … after this one, in order, from the same snapshot and frame. Display
+    /// only; with `textOnly`, listed in the panel and never drawn. Empty for
+    /// every other highlight; cleared, with the whole highlight, by a scroll
+    /// in the window.
+    public internal(set) var numbered: [NumberedTarget] = []
+    /// Identifies the answer `numbered` came from (nil when it is empty).
+    public internal(set) var numberedList: UInt64?
+
+    public struct NumberedTarget: Sendable, Equatable {
+        public let elementID: UInt64
+        /// Window-local points, like ``CommandHighlight/bounds``.
+        public let bounds: CGRect
+        /// The label as the model saw it: nil when it has none or it is withheld.
+        public let label: String?
+        public let role: AccessibilityRole
+    }
 
     /// Global Core Graphics rectangle (top-left origin) for the overlay.
     public var globalBounds: CGRect { bounds.offsetBy(dx: windowFrame.minX, dy: windowFrame.minY) }
